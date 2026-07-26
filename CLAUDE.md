@@ -1,0 +1,238 @@
+# hs-assistant
+
+A Hearthstone assistant that reads the game's own logs, tracks your deck and the
+matchup, and gives you the best line each turn. Advisory only — it never sends
+input to the game.
+
+## Read this first
+
+**This is not a screen-scraper.** Hearthstone writes a complete, structured
+game-state stream to `Power.log` once a `log.config` file is installed. Every
+card ID, zone change, mana crystal, health total and mulligan is in there,
+exactly. Anything that looks like it needs OCR is almost certainly already in
+the log — check `powerlog.py` and `gamestate.py` before reaching for the
+screen. Screen capture exists here as a recording artifact, an optional vision
+fallback, and a source of calibration frames — **not** as the state source.
+
+## Environment (this machine)
+
+| Thing | Value |
+| --- | --- |
+| Hearthstone install | `D:\Blizzard\Hearthstone` (found via the uninstall registry key) |
+| Logs | `D:\Blizzard\Hearthstone\Logs\Hearthstone_<timestamp>\` |
+| log.config target | `%LOCALAPPDATA%\Blizzard\Hearthstone\log.config` |
+| Python | 3.12.10 |
+| Deps | `anthropic`, `mss`, `requests`, `Pillow`, stdlib `tkinter` |
+| Display | 3440×1440 ultrawide, single monitor |
+
+`Config._find_hearthstone_install()` reads the registry, so the path is not
+hardcoded — it works on another machine without edits.
+
+## ⚠️ The log size cap — the most important operational fact
+
+**Hearthstone stops writing logs once they hit a size cap. Silently.** No
+rotation, no new file, no error, no process restart. The game keeps running and
+the feed simply ends, which looks exactly like the tracker freezing.
+
+This bit us mid-session: `Zone.log` reached ~10 MB and both it and `Power.log`
+stopped at the same second. `Zone` was enabled "for cheap sanity checks" and is
+*larger than Power.log* while carrying nothing Power doesn't.
+
+Consequences baked into the code:
+
+- `logconfig.SECTIONS` is **`Power`, `Decks`, `LoadingScreen`** only. Do not add
+  `Zone` back. Every enabled section eats the same budget.
+- `logconfig.is_installed()` requires an **exact** match, not a superset — an
+  extra section counts as "not installed" so it gets cleaned up.
+- `app._check_log_stalled()` turns the status bar red when Power.log has been
+  quiet for 90s during a game, rather than letting the overlay sit on a stale
+  board.
+
+The only fix once it happens is a full Hearthstone restart.
+
+## Architecture
+
+```
+Decks.log ──► decks.DeckWatcher ──► TrackedDeck (your 30 cards, from deckstring)
+                                          │
+Power.log ──► logreader.LogTailer         │
+                    │                     │
+                    ▼                     │
+            powerlog.PowerLogParser       │
+                    │ Events              │
+                    ▼                     ▼
+            gamestate.GameState ──► advisor.Advisor ──► Claude ──► Plan
+                    │                     ▲                         │
+                    ├──► matchup ─────────┘                         │
+                    │    ArchetypeMatcher                           ▼
+                    │                                    state/plan.json
+                    ▼                                          │
+            snapshot.write() ──► state/current.txt              ▼
+                    (coach mode / debugging)            overlay.Overlay
+                                                               ▲
+                    capture.ScreenCapture ─────────────────────┘
+                    art.TileCache (card images)
+```
+
+`app.Assistant` owns all of it and drives one non-blocking `tick()` from the
+tkinter event loop.
+
+## Module map
+
+| File | Responsibility |
+| --- | --- |
+| `config.py` | Paths, model, capture and overlay settings. Registry lookup for the install dir. `config.json` overrides, then env vars. |
+| `logconfig.py` | Writes `log.config`. See the size-cap section above. |
+| `cards.py` | HearthstoneJSON card DB → `data/cards.json`, refreshed every 14 days. Lookup by card id, dbfId **and name**. |
+| `deckstring.py` | Base64 + varint deckstring decoder, including sideboards. |
+| `logreader.py` | Tails a log file, follows session-folder rotation, handles truncation. |
+| `powerlog.py` | Line → `Event`. Indentation-sensitive: tag lines attach to the preceding entity block. |
+| `gamestate.py` | `Event` → queryable state: zones, mana, health, board, secrets, hand, deck depletion, mulligan. |
+| `decks.py` | Parses `Decks.log`; `TrackedDeck.remaining()` does the "cards left" math. |
+| `matchup.py` | Rule-based archetype scoring, plus `unseen` — the prediction of what they still hold. |
+| `importer.py` | Builds `data/archetypes.json` from pasted decklists. Works out signature vs common cards itself. |
+| `advisor.py` | Builds the prompt, calls Claude with **structured output**, writes the resulting `Plan`. |
+| `plan.py` | `Plan`/`Step` model + JSON schema. The contract between advisor and UI. |
+| `snapshot.py` | Renders state to `state/current.txt`. Powers coach mode and is the debug view of what the model was told. |
+| `art.py` | Card tiles from HearthstoneJSON's CDN, cached to `data/tiles/`, downloaded on worker threads. |
+| `capture.py` | `mss` screenshots; ring buffer plus per-turn calibration frames. |
+| `overlay.py` | Frameless always-on-top tkinter window: plan, deck, opponent, tooltips. |
+| `app.py` | Orchestrator; owns the tick loop. |
+| `main.py` | Entry point and CLI. |
+
+## Key implementation decisions
+
+- **Local player detection** (`gamestate._maybe_identify_local_player`): the
+  opponent's hand entities are created with an empty `CardID`; yours arrive
+  fully identified. The first revealed card in hand settles which player you
+  are. Don't replace this with account-ID matching — it's more fragile.
+- **Hero entity** (`gamestate.hero`): `HERO_ENTITY` arrives as a **tag line
+  inside the `Player` block**, not as a later `TAG_CHANGE`. Read it off the
+  player entity; the cached id is only a fallback.
+- **Deck depletion** (`Entity.from_deck`): an entity is flagged when first seen
+  in `DECK`. Only flagged entities count against the decklist, so Discover
+  picks and tokens don't wrongly decrement it.
+- **Committed vs offered** (`COMMITTED_ZONES`): opponent cards only count as
+  "played" from `PLAY`/`GRAVEYARD`/`SECRET`. `SETASIDE` holds Discover options
+  — counting those would skew archetype matching with cards they were merely
+  shown.
+- **Hand order matters**: `describe_state` numbers the hand and marks
+  `<-- OUTCAST POSITION`, because Outcast only triggers from the leftmost or
+  rightmost card and the model otherwise assumes it can choose.
+- **Structured output**: the advisor uses `output_config.format` with
+  `plan.PLAN_SCHEMA`. The schema has **no field for alternatives**, so "give me
+  one line, not options" is enforced structurally rather than by prompt alone.
+  `mana_spent` is explicit so over-spend is visible.
+- **Prompt caching**: system prompt is two blocks — instructions and your
+  decklist — with `cache_control` on the second. Watch `Advice.cached_tokens`;
+  if it stays 0 across turns something is mutating the prefix.
+- **Overlay docks to the game** (`app._pump_dock`): snapped to the Hearthstone
+  window's edge, matching its height, re-checked every 1.5s. Deliberately
+  *beside* and not *on top* — the failure mode of a true in-game overlay is
+  covering the card it just told you to click.
+- **Non-blocking**: `tick()` never blocks. Claude calls run on a worker thread
+  and post back through a queue.
+
+## Modes
+
+**API mode** (`use_api: true`) — the app calls Claude itself each turn and
+renders the plan. What it was built for.
+
+**Coach mode** (`use_api: false` / `--no-api`) — no API key needed. Every
+material state change rewrites `state/current.txt`; a human or Claude Code reads
+it and writes `state/plan.json`, which the overlay picks up by mtime. Used to
+verify the tracker before spending tokens, and still the best debugging view.
+
+## Status
+
+_Last updated: 2026-07-26._
+
+### Working, verified against real games
+- [x] Log pipeline: `log.config` install, tailing, rotation, stall detection
+- [x] Card DB (35,320 cards) and deckstring decoding
+- [x] Game state: zones, mana, health, board, secrets, hand order, mulligan
+- [x] Deck tracking with correct handling of generated cards
+- [x] Opponent tracking split into **played** / **known in hand** / **predicted**
+- [x] 30 archetypes imported from HSReplay's own signature cores (2026-07-17)
+- [x] Structured turn plans rendered as numbered steps with card art
+- [x] Card art tiles, aspect-correct, background-downloaded
+- [x] Overlay docking, hover tooltips, opponent panel
+- [x] Coach mode end-to-end over several full games
+
+### Not done
+- [ ] **In-game arrows / mulligan circles.** 16 calibration frames collected
+      (hand sizes 2–9) in `captures/calibration/`; the geometry has not been
+      fitted yet. Mulligan is the right first target — 3–4 evenly spaced cards
+      versus a fanned hand.
+- [ ] Board card **text** in the prompt. Hand and deck get full rules text;
+      board minions are name + stats only. This caused a real misplay
+      (see Lightshower Elemental below).
+- [ ] Rush vs Charge distinction in `BoardMinion.can_attack`.
+- [ ] Live API mode has never run — no key on this machine, so the response
+      path (`usage`, `stop_reason`, plan parsing) is written to the SDK
+      contract but unexercised.
+- [ ] Post-game review mode; win-rate tracking per archetype.
+
+## Bugs found by playing (all fixed)
+
+1. **Hero entity never resolved** — class and health read as unknown/0.
+   `HERO_ENTITY` is a tag line in the `Player` block, not a `TAG_CHANGE`.
+2. **Deck watcher missed decks** — only matched `Finding Game With Deck`; real
+   logs also use `Deck Contents Received` and `Finished Editing Deck`.
+3. **`FULL_ENTITY - Updating [entityName=...]`** (bare bracket, no `Entity=`)
+   didn't match the regex and was silently dropped.
+4. **Discover options counted as plays** — `SETASIDE` wasn't excluded.
+5. **Opponent's hero card polluted archetype matching.**
+6. **Class names** — `DEMONHUNTER` rendered as "Demonhunter".
+7. **Card art stretched** — 256×59 tiles squashed into a wide row instead of
+   aspect-preserving crop.
+8. **Overlay ignored its configured position** — `overrideredirect` windows need
+   geometry re-applied after realization.
+9. **Zone.log killed the log feed** — see the size-cap section.
+10. **Mulligan never triggered a snapshot** — `step` wasn't in
+    `snapshot.signature()`, so the mulligan phase didn't register as a change.
+
+## Coaching mistakes worth not repeating
+
+These are advice errors, not code errors, but they're the ones that cost games:
+
+- **Read the card text before recommending a play.** Killing *Lightshower
+  Elemental* healed the opponent 8 (`Deathrattle: Restore 8 Health`) and turned
+  a lethal turn into a 4-point swing the wrong way. The DB had the text; it
+  wasn't checked. Board minions not carrying rules text in the prompt is the
+  systemic fix (see Not done).
+- **Rush ≠ Charge.** Rush minions cannot attack face the turn they're played.
+- **Check `[can't attack]` before writing an attack step.** It's in the state.
+- **Check mana before writing the first line**, not after.
+- **Don't call a game lost from one wiped board.** A deck that generates
+  (Void Souls, Dreadseeds) rebuilds from empty; a concede was recommended at
+  5 hp and the position turned into a winning one two turns later.
+
+## Testing
+
+`python main.py --check` verifies install path, log.config, log presence, card
+DB and credentials.
+
+`python main.py --replay <Power.log>` parses a saved log and prints final state.
+
+Scratch tests used during the build, worth making real under `tests/`:
+
+1. **Parser/state** — synthesise `GameState.DebugPrintPower()` lines covering
+   `CREATE_GAME`, both `Player` entities, heroes with `HERO_ENTITY` tags,
+   `RESOURCES`/`RESOURCES_USED`, a `SHOW_ENTITY` draw out of `DECK`, and a
+   `FULL_ENTITY` generated straight into `HAND` (must *not* count as drawn).
+2. **Deckstring** — hand-encode with varints (1x, 2x and nx branches), decode,
+   assert class/format/size and `remaining()` math.
+3. **Request shape** — stub the client, capture `messages.create` kwargs,
+   assert model, `thinking`, `output_config` and that `cache_control` is on
+   system block 1 but not block 0.
+
+## Conventions
+
+- No input automation, ever. Reading logs and suggesting plays keeps this in
+  the same category as Hearthstone Deck Tracker; sending clicks does not.
+- Everything derived from the log is exact — don't hedge values that came from
+  `gamestate.py`.
+- Keep `tick()` non-blocking; anything slow goes on a thread.
+- Never offer the player alternatives. Weigh branches internally, output the
+  winner. The plan schema enforces this.

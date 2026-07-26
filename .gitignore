@@ -1,0 +1,19 @@
+# Regenerable caches, re-downloaded on demand
+data/cards.json
+data/tiles/
+
+# Screen capture output
+captures/
+
+# Coach-mode state dumps
+state/
+
+# Local settings
+config.json
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.vscode/
+.idea/
