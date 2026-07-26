@@ -416,10 +416,26 @@ class Overlay:
             return
 
         y = 0
+        # A plan written during the opponent's turn predates their plays and
+        # your draw, so it must never read as final.
+        status = getattr(plan, "_status", "fresh")
+        if status != "fresh":
+            banner, colour = {
+                "draft": ("DRAFT — opponent still playing, will recheck", WARN),
+                "stale": ("STALE — board has moved on, recomputing", BAD),
+            }[status]
+            canvas.create_rectangle(0, y, width, y + 20, fill=BG, outline="")
+            canvas.create_text(
+                8, y + 10, anchor="w", text=banner, fill=colour,
+                font=("Segoe UI Semibold", 8),
+            )
+            y += 22
+
         if plan.summary:
             canvas.create_text(
-                8, y + 11, anchor="w", text=plan.summary, fill=GOOD, font=FONT_BOLD,
-                width=width - 16,
+                8, y + 11, anchor="w", text=plan.summary,
+                fill=FG_DIM if status != "fresh" else GOOD,
+                font=FONT_BOLD, width=width - 16,
             )
             y += 26
 

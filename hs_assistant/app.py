@@ -19,6 +19,7 @@ from .capture import ScreenCapture, find_hearthstone_window
 from .config import Config
 from .decks import DeckWatcher, TrackedDeck
 from .gamestate import GameState
+from .ingame import InGameOverlay
 from .logreader import LogTailer, newest_session_dir
 from .matchup import ArchetypeMatcher, Matchup
 from .overlay import Overlay
@@ -60,6 +61,7 @@ class Assistant:
         self._docked_geometry = ""
         self._calib_turn = -1
         self._calib_mulligan = False
+        self._mulligan_seen_at: float | None = None
         self._log_stall_warned = False
 
         self.overlay = Overlay(
@@ -70,6 +72,13 @@ class Assistant:
         )
         self.overlay.auto_var.set(self.auto_advise)
         self.overlay.describe_card = self._describe_card
+
+        # Marks drawn on the cards themselves. Only the mulligan is mapped so
+        # far; the in-game hand fans along an arc and is not calibrated yet.
+        try:
+            self.ingame = InGameOverlay(self.overlay.root)
+        except Exception:
+            self.ingame = None  # never let a cosmetic overlay break the tracker
 
     def _describe_card(self, card_id: str) -> str:
         """Tooltip body for a hovered row: name, stats, then rules text."""
@@ -103,6 +112,8 @@ class Assistant:
         self.shutdown()
 
     def shutdown(self) -> None:
+        if self.ingame is not None:
+            self.ingame.hide()
         self.power_log.close()
         self.decks_log.close()
         self.capture.close()
@@ -135,6 +146,7 @@ class Assistant:
             self._maybe_calibration_shot()
             self._pump_dock()
             self._pump_plan()
+            self._pump_mulligan_marks()
             self._pump_results()
             self._maybe_auto_advise()
         except Exception as exc:  # keep the overlay alive through any hiccup
@@ -230,12 +242,23 @@ class Assistant:
 
         # The mulligan is the simplest layout to map -- 3 or 4 cards, evenly
         # spaced and centred -- so it gets its own frame.
+        #
+        # The log enters the mulligan step while the client is still on the
+        # "Finding Opponent" screen, so capturing immediately catches the queue
+        # animation instead of the cards. Wait for the deal to finish.
         if self.state.in_mulligan:
-            if not self._calib_mulligan:
-                self._calib_mulligan = True
-                offered = len(self.state.mulligan_hand())
-                self.capture.capture_calibration(f"mulligan_cards{offered}")
+            if self._calib_mulligan:
+                return
+            if self._mulligan_seen_at is None:
+                self._mulligan_seen_at = time.monotonic()
+                return
+            if time.monotonic() - self._mulligan_seen_at < 4.0:
+                return
+            self._calib_mulligan = True
+            offered = len(self.state.mulligan_hand())
+            self.capture.capture_calibration(f"mulligan_cards{offered}")
             return
+        self._mulligan_seen_at = None
 
         if not self.state.is_local_turn() or self.state.turn == self._calib_turn:
             return
@@ -286,6 +309,39 @@ class Assistant:
             self._docked_geometry = geometry
             self.overlay.root.geometry(geometry)
 
+    def _pump_mulligan_marks(self) -> None:
+        """Draw keep/toss rings on the cards themselves during the mulligan.
+
+        Verdicts come from the plan's keep/toss steps, matched to the offered
+        cards by name. A card with no verdict gets no ring rather than a
+        guessed one -- a confident mark on the wrong card is worse than none.
+        """
+        if self.ingame is None:
+            return
+
+        if not self.state.in_mulligan:
+            self.ingame.hide()
+            return
+
+        plan = plan_mod.load()
+        if plan is None:
+            return
+
+        verdicts_by_name = {
+            step.card: (step.action == "keep")
+            for step in plan.steps
+            if step.action in plan_mod.MULLIGAN_ACTIONS
+        }
+        if not verdicts_by_name:
+            return
+
+        offered = [c.name if c else "" for c in self.state.mulligan_hand()]
+        marks = [verdicts_by_name.get(name) for name in offered]
+        if any(m is None for m in marks):
+            return  # plan doesn't cover this hand -- probably stale
+
+        self.ingame.show_mulligan([bool(m) for m in marks])
+
     def _pump_plan(self) -> None:
         """Re-render the step list when state/plan.json changes on disk.
 
@@ -302,6 +358,8 @@ class Assistant:
 
         loaded = plan_mod.load()
         if loaded is not None:
+            # Tag freshness so the panel can show a draft as a draft.
+            loaded._status = loaded.status_for(self.state.turn, self.state.is_local_turn())
             self.overlay.set_plan(loaded, self.card_db.by_name)
             self.overlay.tiles.prefetch(
                 [c.card_id for c in (self.card_db.by_name(s.card) for s in loaded.steps) if c]
@@ -342,6 +400,7 @@ class Assistant:
     def _on_game_start(self) -> None:
         self._session_started = True
         self._calib_mulligan = False
+        self._mulligan_seen_at: float | None = None
         self._advised_turn = -1
         self.matchup = Matchup()
         self.matcher.reload()

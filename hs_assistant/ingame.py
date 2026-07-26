@@ -1,0 +1,173 @@
+"""A click-through overlay drawn directly on top of the Hearthstone window.
+
+Used for marks that only make sense *on* a card -- the green keep / red toss
+circles during the mulligan. Everything else belongs in the docked panel, which
+never covers the board.
+
+Two Windows-specific pieces make this work:
+
+  -transparentcolor   tkinter paints one magic colour as fully transparent, so
+                      the window is invisible except where we draw.
+  WS_EX_TRANSPARENT   the window stops receiving mouse input entirely, so
+                      clicks land on Hearthstone underneath. Without this the
+                      overlay would eat every click on the cards it marks.
+
+Coordinates come from geometry.py and are fractions of the game's client rect,
+so they hold at any resolution.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import tkinter as tk
+
+from . import geometry
+from .capture import find_hearthstone_window
+
+# Any colour that never appears in what we draw. Pure magenta is conventional.
+CHROMA = "#ff00ff"
+
+GOOD = "#3ddc84"
+BAD = "#ff5555"
+SHADOW = "#00110a"
+
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+
+_user32 = ctypes.windll.user32
+
+
+def _make_click_through(hwnd: int) -> None:
+    """Add the extended styles that let mouse input pass straight through."""
+    get_long = getattr(_user32, "GetWindowLongPtrW", _user32.GetWindowLongW)
+    set_long = getattr(_user32, "SetWindowLongPtrW", _user32.SetWindowLongW)
+    style = get_long(hwnd, GWL_EXSTYLE)
+    set_long(
+        hwnd,
+        GWL_EXSTYLE,
+        style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+    )
+
+
+class InGameOverlay:
+    """Draws marks over the game window. Owns no state beyond what is shown."""
+
+    def __init__(self, parent: tk.Misc):
+        self.window = tk.Toplevel(parent)
+        self.window.overrideredirect(True)
+        self.window.attributes("-topmost", True)
+        self.window.attributes("-transparentcolor", CHROMA)
+        self.window.configure(bg=CHROMA)
+
+        self.canvas = tk.Canvas(
+            self.window, bg=CHROMA, highlightthickness=0, bd=0
+        )
+        self.canvas.pack(fill="both", expand=True)
+
+        self._region: dict | None = None
+        self._visible = False
+        self._styled = False
+        self.window.withdraw()
+
+    # -- window plumbing ---------------------------------------------------
+
+    def _ensure_styles(self) -> None:
+        """Apply click-through once the window actually has a handle."""
+        if self._styled:
+            return
+        self.window.update_idletasks()
+        hwnd = _user32.GetParent(self.window.winfo_id()) or self.window.winfo_id()
+        _make_click_through(hwnd)
+        self._styled = True
+
+    def _follow_game(self) -> bool:
+        """Match the game's client rect. False if Hearthstone isn't up."""
+        region = find_hearthstone_window()
+        if region is None:
+            return False
+        if region != self._region:
+            self._region = region
+            self.window.geometry(
+                f"{region['width']}x{region['height']}+{region['left']}+{region['top']}"
+            )
+        return True
+
+    def hide(self) -> None:
+        if self._visible:
+            self.window.withdraw()
+            self._visible = False
+        self.canvas.delete("all")
+
+    # -- drawing -----------------------------------------------------------
+
+    def _ring(self, cx: int, cy: int, radius: int, colour: str, label: str) -> None:
+        """A thick ring with a glyph, readable over any card art."""
+        # A dark halo first so the ring stays visible on light art.
+        self.canvas.create_oval(
+            cx - radius - 3, cy - radius - 3, cx + radius + 3, cy + radius + 3,
+            outline=SHADOW, width=7,
+        )
+        self.canvas.create_oval(
+            cx - radius, cy - radius, cx + radius, cy + radius,
+            outline=colour, width=5,
+        )
+        self.canvas.create_text(
+            cx, cy, text=label, fill=colour, font=("Segoe UI Black", max(14, radius)),
+        )
+
+    def show_mulligan(self, verdicts: list[bool]) -> None:
+        """Mark each offered card: True = keep (green ✓), False = toss (red ✕).
+
+        `verdicts` is in the same left-to-right order as the mulligan hand.
+        """
+        if not verdicts or not self._follow_game():
+            self.hide()
+            return
+
+        self._ensure_styles()
+        self.canvas.delete("all")
+
+        width = self._region["width"]
+        height = self._region["height"]
+        spots = geometry.mulligan_card_centres(len(verdicts), width, height)
+        radius = geometry.mulligan_mark_radius(width, height)
+
+        for (cx, cy), keep in zip(spots, verdicts):
+            self._ring(
+                cx, cy, radius,
+                GOOD if keep else BAD,
+                "✓" if keep else "✕",
+            )
+
+        if not self._visible:
+            self.window.deiconify()
+            self.window.attributes("-topmost", True)
+            self._visible = True
+
+    def show_debug_grid(self) -> None:
+        """Draw the calibration reference: card centres for 3 and 4 cards.
+
+        Used to check the geometry constants against a real screen without
+        needing a live mulligan.
+        """
+        if not self._follow_game():
+            return
+        self._ensure_styles()
+        self.canvas.delete("all")
+
+        width = self._region["width"]
+        height = self._region["height"]
+        radius = geometry.mulligan_mark_radius(width, height)
+
+        for count, colour in ((3, GOOD), (4, BAD)):
+            for index, (cx, cy) in enumerate(
+                geometry.mulligan_card_centres(count, width, height), start=1
+            ):
+                self._ring(cx, cy, radius, colour, str(index))
+
+        if not self._visible:
+            self.window.deiconify()
+            self._visible = True

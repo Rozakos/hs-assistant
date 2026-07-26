@@ -66,8 +66,19 @@ PLAN_SCHEMA = {
             "items": {"type": "string"},
         },
         "mana_spent": {"type": "integer"},
+        "for_turn": {
+            "type": "integer",
+            "description": "The turn number this line was computed for.",
+        },
+        "provisional": {
+            "type": "boolean",
+            "description": (
+                "True when written during the opponent's turn, before their "
+                "plays and your draw are known. Such a plan is a draft."
+            ),
+        },
     },
-    "required": ["summary", "steps", "watch_for", "mana_spent"],
+    "required": ["summary", "steps", "watch_for", "mana_spent", "for_turn", "provisional"],
     "additionalProperties": False,
 }
 
@@ -119,10 +130,30 @@ class Plan:
     steps: list[Step] = field(default_factory=list)
     watch_for: list[str] = field(default_factory=list)
     mana_spent: int = 0
+    for_turn: int = 0
+    """Turn this line was computed for. 0 = unknown (legacy plans)."""
+    provisional: bool = False
+    """Written during the opponent's turn, so it predates their plays and your
+    draw. Shown as a draft until recomputed against the real board."""
 
     @property
     def is_empty(self) -> bool:
         return not self.steps and not self.summary
+
+    def status_for(self, current_turn: int, is_your_turn: bool) -> str:
+        """How much this plan can still be trusted: fresh | draft | stale.
+
+        A draft was written ahead of time and hasn't been checked against the
+        real board yet. A stale plan was computed for a turn that has passed --
+        the board it assumed is gone.
+        """
+        if self.for_turn and current_turn > self.for_turn:
+            return "stale"
+        if self.provisional and is_your_turn:
+            return "draft"
+        if self.provisional:
+            return "draft"
+        return "fresh"
 
     @classmethod
     def from_dict(cls, data: dict) -> "Plan":

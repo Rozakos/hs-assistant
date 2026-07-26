@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .cards import CardDB, Card, pretty_class
+from .cards import CardDB, Card, clean_card_text, pretty_class
 from .powerlog import Event
 
 ZONE_DECK = "DECK"
@@ -84,7 +84,14 @@ class BoardMinion:
     frozen: bool
     can_attack: bool
 
-    def describe(self) -> str:
+    def describe(self, with_text: bool = False) -> str:
+        """One line for the prompt.
+
+        `with_text` appends the card's rules text. Board minions were name and
+        stats only for a long time, which hid Deathrattles that decide whether
+        a trade is good -- killing a Lightshower Elemental heals its owner 8,
+        and an IMPFERNAL! dying damages everything. Both changed the right play.
+        """
         name = self.card.name if self.card else (self.card_id or "Unknown minion")
         notes = [
             k
@@ -99,7 +106,11 @@ class BoardMinion:
         if not self.can_attack:
             notes.append("can't attack")
         suffix = f" [{', '.join(notes)}]" if notes else ""
-        return f"{name} {self.attack}/{self.health}{suffix}"
+
+        line = f"{name} {self.attack}/{self.health}{suffix}"
+        if with_text and self.card is not None and self.card.text:
+            line += f" — {clean_card_text(self.card.text)}"
+        return line
 
 
 class GameState:

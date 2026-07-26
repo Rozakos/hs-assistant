@@ -140,7 +140,7 @@ def describe_state(state: GameState, matchup: Matchup) -> str:
 
     my_board = state.board(me)
     lines.append(f"Your board ({len(my_board)}):")
-    lines += [f"  - {m.describe()}" for m in my_board] or ["  (empty)"]
+    lines += [f"  - {m.describe(with_text=True)}" for m in my_board] or ["  (empty)"]
 
     my_secrets = [c for c in state.secrets(me) if c]
     if my_secrets:
@@ -155,7 +155,7 @@ def describe_state(state: GameState, matchup: Matchup) -> str:
 
     their_board = state.board(them)
     lines.append(f"Opponent board ({len(their_board)}):")
-    lines += [f"  - {m.describe()}" for m in their_board] or ["  (empty)"]
+    lines += [f"  - {m.describe(with_text=True)}" for m in their_board] or ["  (empty)"]
 
     their_secrets = state.secrets(them)
     if their_secrets:

@@ -149,6 +149,41 @@ def cmd_import_decks(path: Path) -> int:
     return 0
 
 
+def cmd_calibrate(seconds: float) -> int:
+    """Draw the computed mulligan spots over the live game so they can be checked.
+
+    Green rings are the 3-card layout, red the 4-card one. Compare them against
+    an actual mulligan and adjust the constants in geometry.py.
+    """
+    import tkinter as tk
+
+    from hs_assistant.capture import find_hearthstone_window
+    from hs_assistant.geometry import render_rect
+    from hs_assistant.ingame import InGameOverlay
+
+    region = find_hearthstone_window()
+    if region is None:
+        print("Hearthstone window not found — is the game running?")
+        return 1
+
+    rect = render_rect(region["width"], region["height"])
+    print(f"client rect : {region['width']}x{region['height']} at "
+          f"({region['left']},{region['top']})")
+    print(f"render area : {rect.width}x{rect.height} at (+{rect.left},+{rect.top})")
+    if rect.left or rect.top:
+        print(f"              (pillarbox/letterbox bars detected)")
+
+    root = tk.Tk()
+    root.withdraw()
+    overlay = InGameOverlay(root)
+    overlay.show_debug_grid()
+
+    print(f"\nRings drawn for {seconds:.0f}s. Green = 3-card layout, red = 4-card.")
+    root.after(int(seconds * 1000), root.destroy)
+    root.mainloop()
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Hearthstone assistant")
     parser.add_argument("--install-logs", action="store_true", help="write log.config and exit")
@@ -168,6 +203,14 @@ def main() -> int:
         action="store_true",
         help="coach mode: write state/current.txt instead of calling Claude (no API key needed)",
     )
+    parser.add_argument(
+        "--calibrate",
+        nargs="?",
+        type=float,
+        const=20.0,
+        metavar="SECONDS",
+        help="draw the computed mulligan marks over the live game to check them",
+    )
     args = parser.parse_args()
 
     config = Config.load()
@@ -182,6 +225,8 @@ def main() -> int:
         db = cards.load(force_refresh=True)
         print(f"Refreshed card database: {len(db):,} cards")
         return 0
+    if args.calibrate is not None:
+        return cmd_calibrate(args.calibrate)
     if args.import_decks:
         return cmd_import_decks(args.import_decks)
     if args.install_logs:
