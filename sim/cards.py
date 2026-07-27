@@ -164,6 +164,29 @@ def discover(*names: str) -> Hook:
     return apply
 
 
+def damage_all_enemies(amount: int) -> Hook:
+    def apply(game, player, target=None):
+        enemy = game.opponent_of(player)
+        for minion in list(enemy.board):
+            if not minion.dormant:
+                game.damage(minion, amount, source_player=player)
+        game.damage(enemy.hero, amount, source_player=player)
+        game.resolve_deaths()
+    return apply
+
+
+def nothing() -> Hook:
+    """A card whose real effect the engine cannot express.
+
+    Used where the alternative is a wrong guess. It still costs its mana and
+    still occupies a card slot, so the deck's curve and card economy stay
+    honest even though the effect is missing.
+    """
+    def apply(game, player, target=None):
+        return
+    return apply
+
+
 def damage_split(total: int) -> Hook:
     """N damage dealt one point at a time to random enemy characters."""
     def apply(game, player, target=None):
@@ -241,12 +264,48 @@ CARDS.update(_register(
             lifesteal=True),
     CardDef("Stardust Scythe", 4, kind=WEAPON, attack=3, durability=3),
 
-    # Neutral filler so a second deck can exist --------------------------
-    CardDef("Reinforcement Rallier", 2, attack=2, health=2),
-    CardDef("Rockskipper", 3, attack=3, health=2),
-    CardDef("Sizzling Cinder", 2, attack=2, health=1,
-            deathrattle=damage_face(2)),
+    # --- Face Hunter -----------------------------------------------------
+    #
+    # The real list from HSReplay -- the most-played deck on ladder. Stats and
+    # costs are the printed ones; several effects are approximations, each
+    # noted. The rule followed here: keep cost, stats and card economy exact,
+    # approximate only the effect, and use nothing() rather than guess.
+    CardDef("Hyena", 1, attack=1, health=1, rush=True),
+    CardDef("Underbelly Rat", 1, attack=2, health=1, deathrattle=draw(1)),
+    CardDef("Wild Beast", 5, attack=5, health=5),
+    CardDef("Rock", 1, kind=SPELL, spell=damage(3),
+            needs_target=True, targets_minion=True),
+
+    CardDef("Reinforcement Rallier", 1, attack=2, health=2),
+    CardDef("Rockskipper", 2, attack=1, health=3,
+            battlecry=add_to_hand("Rock")),
+    CardDef("Sizzling Cinder", 1, attack=2, health=1,
+            deathrattle=damage_split(2)),
     CardDef("Arcane Shot", 1, kind=SPELL, spell=damage(2), needs_target=True),
+    CardDef("Wound Prey", 1, kind=SPELL,
+            spell=sequence(damage(1), summon("Hyena")), needs_target=True),
+    # Discover-from-deck; a draw keeps the card economy right.
+    CardDef("Tracking", 1, kind=SPELL, spell=draw(1)),
+    # Deathrattle draw is dropped -- weapons have no deathrattle in the engine.
+    CardDef("Smuggled Shovel", 1, kind=WEAPON, attack=1, durability=2),
+    # Really a Location; modelled as the body it makes.
+    CardDef("Underbelly Network", 2, kind=SPELL, spell=summon("Underbelly Rat")),
+    # Shuffles two copies of itself back in -- not modelled, so this is a floor.
+    CardDef("Beast Tripwire", 4, kind=SPELL, spell=summon("Wild Beast")),
+    CardDef("Arcane Tripwire", 3, kind=SPELL, spell=damage_split(5)),
+    # Upgrades future Animal Companions, which this deck does not run here.
+    CardDef("Tame Pet", 1, kind=SPELL, spell=nothing()),
+    # Replays every 1-Cost card played this game; approximated by its usual
+    # effect, a chunk of split damage.
+    CardDef("Confront the Tol'vir", 5, kind=SPELL, spell=damage_split(4)),
+    CardDef("Quel'dorei Fletcher", 1, attack=1, health=3),
+    CardDef("Niri of the Crater", 3, attack=2, health=5),
+    CardDef("Ranger Captain Alleria", 3, attack=2, health=4, battlecry=draw(1)),
+    CardDef("Ranger Initiate Vereesa", 3, attack=2, health=4, battlecry=draw(1)),
+    CardDef("Ranger General Sylvanas", 3, attack=2, health=4,
+            battlecry=damage_all_enemies(2)),
+
+    # Neutral filler ------------------------------------------------------
     CardDef("Wolf Rider", 3, attack=3, health=1, charge=True),
     CardDef("Stone Guard", 4, attack=2, health=6, taunt=True),
     CardDef("Shielded Scout", 3, attack=3, health=3, divine_shield=True),
@@ -301,6 +360,28 @@ LEGACY_VOID_DEMON_HUNTER = [
 ]
 
 FACE_HUNTER = [
+    # The real list from HSReplay: 25,095 games at 61.9% -- the most-played
+    # deck on ladder, and the one this tracker keeps losing to.
+    "Wound Prey", "Wound Prey",
+    "Niri of the Crater",
+    "Tame Pet", "Tame Pet",
+    "Smuggled Shovel", "Smuggled Shovel",
+    "Rockskipper", "Rockskipper",
+    "Ranger Captain Alleria",
+    "Tracking", "Tracking",
+    "Arcane Shot", "Arcane Shot",
+    "Beast Tripwire", "Beast Tripwire",
+    "Reinforcement Rallier", "Reinforcement Rallier",
+    "Underbelly Network", "Underbelly Network",
+    "Arcane Tripwire", "Arcane Tripwire",
+    "Confront the Tol'vir", "Confront the Tol'vir",
+    "Ranger Initiate Vereesa",
+    "Sizzling Cinder", "Sizzling Cinder",
+    "Quel'dorei Fletcher", "Quel'dorei Fletcher",
+    "Ranger General Sylvanas",
+]
+
+LEGACY_FACE_HUNTER = [
     "Arcane Shot", "Arcane Shot",
     "Reinforcement Rallier", "Reinforcement Rallier",
     "Sizzling Cinder", "Sizzling Cinder",

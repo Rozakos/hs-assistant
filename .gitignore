@@ -21,3 +21,4 @@ venv/
 # Trained simulator weights and generated decklists (regenerable)
 data/sim_value.npz
 sim/_deck_*.txt
+data/_hsreplay_raw.json

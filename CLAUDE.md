@@ -23,6 +23,7 @@ fallback, and a source of calibration frames — **not** as the state source.
 | log.config target | `%LOCALAPPDATA%\Blizzard\Hearthstone\log.config` |
 | Python | 3.12.10 |
 | Deps | `anthropic`, `mss`, `requests`, `Pillow`, stdlib `tkinter` |
+| Venv | `.venv/` — needed for `sim/` (`numpy`, `torch` 2.13 CPU, no GPU here) |
 | Display | 3440×1440 ultrawide, single monitor |
 
 `Config._find_hearthstone_install()` reads the registry, so the path is not
@@ -168,7 +169,9 @@ network — a game costs microseconds, so thousands run in parallel.
 | `sim/arena.py` | Parallel match runner. `python -m sim.arena --games 20000` |
 | `sim/importer.py` | Auto-imports playable cards from the real DB; reports per-deck coverage. |
 | `sim/features.py` | Position → 39-float vector, always from one player's perspective. |
-| `sim/learn.py` | Self-play training. `python -m sim.learn --iterations 20 --games 500` |
+| `sim/decks.py` | Real decklists from HSReplay + per-deck coverage report. |
+| `sim/_receiver.py` | One-shot localhost endpoint for getting scraped data out of the browser. |
+| `sim/learn.py` | Self-play training. `python -m sim.learn --deck-a void_dh --deck-b face_hunter` |
 
 **Throughput: ~3,600 games/sec on 12 workers.** Data generation is not the
 bottleneck; card coverage is.
@@ -196,12 +199,66 @@ Measured, not guessed:
 Restricting the pool is not a compromise, it is the only viable path. Run
 `python -m sim.importer --deck <file>` to price any decklist before committing.
 
-### Not yet real
+### Real decklists (`data/meta_decks.json`)
 
-Opponent decklists. `archetypes.json` holds 6-8 *signature* cards per archetype
-— enough to identify a deck, not to play one. `FACE_HUNTER` in `sim/cards.py`
-is a hand-made approximation, which is why Void DH "wins" that matchup 87%.
-**That number is a fidelity artifact, not a result.**
+**36 archetypes across all 11 classes**, scraped from HSReplay — full 30-card
+lists with games played and win rate, not the 6-8 signature cards in
+`archetypes.json`. `python -m sim.decks --list` prints per-deck coverage;
+`--coverage <name>` names the exact cards still missing.
+
+Two are implemented end to end:
+
+| Deck | Ladder games | Ladder WR |
+| --- | --- | --- |
+| Face Hunter | 25,095 | 61.9% |
+| Void Demon Hunter | 24,072 | 59.8% |
+
+Everything else needs card work — most sit at 0-3 of 30.
+
+**How the scrape works**, because the obvious routes all fail:
+`list_decks_by_win_rate` returns 202 indefinitely, `/api/v1/decks/<id>/` needs
+auth, and the deck pages are client-rendered so the HTML is empty. The data is
+reachable in the **React fiber** on each deck row (`memoizedProps.cards`), which
+is why the extraction walks `__reactFiber$`. Getting it out of the browser also
+needs care: tool output truncates at ~1.4 KB and silently drops slices, and an
+https page cannot `fetch()` or `sendBeacon()` to `http://127.0.0.1` (mixed
+content). A **form POST is a top-level navigation and is allowed** — hence
+`sim/_receiver.py`, a one-shot localhost endpoint.
+
+### Approximated cards
+
+Face Hunter's list is real but several effects are simplified. The rule
+followed: **keep cost, stats and card economy exact, approximate only the
+effect, and use `nothing()` rather than guess.** Tracking is a draw rather than
+a Discover; Beast Tripwire does not shuffle its copies back; Confront the
+Tol'vir is flat split damage instead of replaying your 1-drops; Underbelly
+Network is modelled as the body it makes because Locations do not exist in the
+engine. All are noted inline.
+
+### Known fidelity gap — measured
+
+Void DH beats Face Hunter **74.7%** with *both* seats played by the trained
+model (960 games). On ladder Face Hunter is the more successful deck (61.9% vs
+59.8%), so the true head-to-head is nowhere near that.
+
+The first suspicion was the Greedy baseline — it scores trades above face damage
+and so plays aggro decks as midrange. That is real, and any win rate measured
+*against Greedy* says more about Greedy than about the decks. But it is not the
+cause here: the number barely moved when both sides used the trained model.
+
+**The cause is the approximated cards, and it is almost all on one side.** Face
+Hunter's engine is exactly what got simplified — Beast Tripwire shuffling two
+more copies in, Confront the Tol'vir replaying every 1-drop, Quel'dorei Fletcher
+making Steady Shot free, Niri doubling 1-cost minions, and Tame Pet reduced to a
+literal no-op. Void DH lost far less in translation.
+
+So: **~25 points of that win rate is missing card text.** Useful as a
+calibration on how much approximation costs, and a reminder that a simulator
+result is only worth what its worst-modelled card is. Do not read matchup
+numbers out of this engine until the effects are real.
+
+`head_to_head()` in `learn.py` runs this check; the trainer prints it
+automatically whenever the two decks differ.
 
 ## Modes
 
@@ -215,7 +272,7 @@ verify the tracker before spending tokens, and still the best debugging view.
 
 ## Status
 
-_Last updated: 2026-07-27._
+_Last updated: 2026-07-28._
 
 ### Working, verified against real games
 - [x] Log pipeline: `log.config` install, tailing, rotation, stall detection
@@ -233,7 +290,8 @@ _Last updated: 2026-07-27._
       on screen. `geometry.py` + `ingame.py`.
 - [x] Dormancy read from the log (`DORMANT` / `UNTOUCHABLE`)
 - [x] **Combat solver** — exact enumeration, 19 tests, wired into the prompt
-- [x] **Simulator + self-play training** — 42 engine tests, ~3,600 games/sec
+- [x] **Simulator + self-play training** — 49 tests, ~2,400-3,600 games/sec
+- [x] **Real decklists** — 36 archetypes, all 11 classes, in `data/meta_decks.json`
 - [x] Plan freshness: drafts written during the opponent's turn are labelled
       and greyed rather than passing as final
 - [x] Board card text, Rush vs Charge, aura-granted Taunt
@@ -250,8 +308,13 @@ _Last updated: 2026-07-27._
       contract but unexercised. **This is also the fix for mulligan-circle
       latency**: in coach mode the circles only appear once a human writes the
       plan, which is usually after the mulligan has closed.
-- [ ] **Real opponent decklists** for the simulator. The single biggest
-      fidelity gap — see "Not yet real" above.
+- [ ] **Card coverage for the other 34 meta decks.** The lists are in
+      `data/meta_decks.json`; most sit at 0-3 of 30 implemented.
+- [ ] **An aggro-competent baseline agent.** Greedy misplays face decks, which
+      makes every measured matchup win rate suspect.
+- [ ] **A torch MLP value function.** The linear model plateaus after ~4
+      training iterations; capacity, not data, is the limit. `learn.py` already
+      emits the `(X, y)` arrays it would need.
 - [ ] **Discover and start-of-turn triggers** in the engine. Those two features
       plus four card hooks take the real deck from 70% to 100%.
 - [ ] **Weapons in `gamestate.py`.** Not tracked at all, so `snapshot.py` never

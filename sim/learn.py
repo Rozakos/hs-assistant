@@ -25,7 +25,8 @@ from pathlib import Path
 import numpy as np
 
 from .agents import GreedyAgent, RandomAgent
-from .cards import CARDS, FACE_HUNTER, VOID_DEMON_HUNTER
+from .arena import DECKS
+from .cards import CARDS
 from .features import N_FEATURES, encode
 from .game import END_TURN, Game
 
@@ -105,14 +106,27 @@ class ValueAgent:
         return best
 
 
-def _play_and_record(seed: int, weights: np.ndarray, epsilon: float):
-    """One self-play game. Returns (features, outcomes) for both seats."""
-    game = Game(
-        [CARDS[n] for n in VOID_DEMON_HUNTER],
-        [CARDS[n] for n in VOID_DEMON_HUNTER],
-        class_a="DEMONHUNTER", class_b="DEMONHUNTER",
+def _build(seed: int, deck_a: str, deck_b: str) -> Game:
+    cards_a, class_a = DECKS[deck_a]
+    cards_b, class_b = DECKS[deck_b]
+    return Game(
+        [CARDS[n] for n in cards_a],
+        [CARDS[n] for n in cards_b],
+        class_a=class_a, class_b=class_b,
         seed=seed,
     )
+
+
+def _play_and_record(seed: int, weights: np.ndarray, epsilon: float,
+                     deck_a: str = "void_dh", deck_b: str = "void_dh"):
+    """One self-play game. Returns (features, outcomes) for both seats.
+
+    One shared value function plays both sides. The features are written from
+    the mover's perspective, so the same weights answer "is this good for me"
+    regardless of which deck is holding them -- which is what lets a single
+    model learn a real matchup rather than a mirror.
+    """
+    game = _build(seed, deck_a, deck_b)
     agents = [
         ValueAgent(weights, epsilon, seed * 2 + 1),
         ValueAgent(weights, epsilon, seed * 2 + 2),
@@ -136,8 +150,9 @@ def _play_and_record(seed: int, weights: np.ndarray, epsilon: float):
 
 
 def _worker(args):
-    start, count, weights, epsilon = args
-    parts = [_play_and_record(start + i, weights, epsilon) for i in range(count)]
+    start, count, weights, epsilon, deck_a, deck_b = args
+    parts = [_play_and_record(start + i, weights, epsilon, deck_a, deck_b)
+             for i in range(count)]
     parts = [(X, y) for X, y in parts if len(X)]
     if not parts:
         return np.zeros((0, N_FEATURES), np.float32), np.zeros(0, np.float32)
@@ -145,13 +160,13 @@ def _worker(args):
 
 
 def generate(games: int, weights: np.ndarray, epsilon: float,
-             workers: int, base_seed: int):
+             workers: int, base_seed: int, deck_a: str, deck_b: str):
     if workers <= 1:
-        return _worker((base_seed, games, weights, epsilon))
+        return _worker((base_seed, games, weights, epsilon, deck_a, deck_b))
     per = games // workers
     slices = [
         (base_seed + w * per, per + (games % workers if w == workers - 1 else 0),
-         weights, epsilon)
+         weights, epsilon, deck_a, deck_b)
         for w in range(workers)
     ]
     with ProcessPoolExecutor(max_workers=workers) as pool:
@@ -159,14 +174,10 @@ def generate(games: int, weights: np.ndarray, epsilon: float,
     return np.concatenate([X for X, _ in parts]), np.concatenate([y for _, y in parts])
 
 
-def _duel(seed: int, weights: np.ndarray, opponent: str) -> int | None:
+def _duel(seed: int, weights: np.ndarray, opponent: str,
+          deck_a: str = "void_dh", deck_b: str = "void_dh") -> int | None:
     """One evaluation game: the model as player A against a scripted agent."""
-    game = Game(
-        [CARDS[n] for n in VOID_DEMON_HUNTER],
-        [CARDS[n] for n in VOID_DEMON_HUNTER],
-        class_a="DEMONHUNTER", class_b="DEMONHUNTER",
-        seed=seed,
-    )
+    game = _build(seed, deck_a, deck_b)
     other = {"greedy": GreedyAgent, "random": RandomAgent}[opponent](seed + 7)
     agents = [ValueAgent(weights, 0.0, seed), other]
     for _ in range(ACTION_LIMIT):
@@ -177,24 +188,65 @@ def _duel(seed: int, weights: np.ndarray, opponent: str) -> int | None:
 
 
 def _duel_slice(args) -> tuple[int, int]:
-    start, count, weights, opponent = args
+    start, count, weights, opponent, deck_a, deck_b = args
     wins = decided = 0
     for i in range(count):
-        winner = _duel(start + i, weights, opponent)
+        winner = _duel(start + i, weights, opponent, deck_a, deck_b)
         if winner is not None:
             decided += 1
             wins += (winner == 0)
     return wins, decided
 
 
+def _mirror_slice(args) -> tuple[int, int]:
+    start, count, weights, deck_a, deck_b = args
+    wins = decided = 0
+    for i in range(count):
+        seed = start + i
+        game = _build(seed, deck_a, deck_b)
+        agents = [ValueAgent(weights, 0.0, seed * 3 + 1),
+                  ValueAgent(weights, 0.0, seed * 3 + 2)]
+        for _ in range(ACTION_LIMIT):
+            if game.over:
+                break
+            game.step(agents[game.current].act(game))
+        if game.winner is not None:
+            decided += 1
+            wins += (game.winner == 0)
+    return wins, decided
+
+
+def head_to_head(weights: np.ndarray, games: int, workers: int,
+                 deck_a: str, deck_b: str, base_seed: int = 7_000_000) -> tuple[int, int]:
+    """Both seats played by the trained model.
+
+    The only honest read on a matchup. Measuring against Greedy says more about
+    Greedy than about the decks -- it scores trades above face damage, so it
+    runs an aggro deck like a midrange one and loses matchups it should win.
+    """
+    workers = max(workers, 1)
+    per = max(1, games // workers)
+    slices = [(base_seed + w * per, per, weights, deck_a, deck_b)
+              for w in range(workers)]
+    wins = decided = 0
+    if workers <= 1:
+        return _mirror_slice(slices[0])
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        for w, d in pool.map(_mirror_slice, slices):
+            wins += w
+            decided += d
+    return wins, decided
+
+
 def evaluate(weights: np.ndarray, games: int, opponent: str,
-             workers: int, base_seed: int = 900_000) -> float:
+             workers: int, base_seed: int = 900_000,
+             deck_a: str = "void_dh", deck_b: str = "void_dh") -> float:
     workers = max(workers, 1)
     per = max(1, games // workers)
     slices = [
         (base_seed + w * per,
          per + (games - per * workers if w == workers - 1 else 0),
-         weights, opponent)
+         weights, opponent, deck_a, deck_b)
         for w in range(workers)
     ]
     wins = decided = 0
@@ -216,10 +268,13 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--epsilon", type=float, default=0.15)
     parser.add_argument("--fresh", action="store_true", help="ignore any saved model")
+    parser.add_argument("--deck-a", default="void_dh", choices=sorted(DECKS))
+    parser.add_argument("--deck-b", default="void_dh", choices=sorted(DECKS))
     args = parser.parse_args()
 
     model = LinearValue() if args.fresh else LinearValue.load()
-    print(f"training on {args.workers} workers, {args.games} games/iteration\n")
+    print(f"training {args.deck_a} vs {args.deck_b} on {args.workers} workers, "
+          f"{args.games} games/iteration\n")
     print(f"{'iter':>4} {'samples':>8} {'loss':>7} {'vs greedy':>10} {'vs random':>10} {'sec':>6}")
 
     seed = 0
@@ -228,15 +283,18 @@ def main() -> int:
         started = time.perf_counter()
         # Anneal exploration: wide early, sharp once the model is worth trusting.
         epsilon = args.epsilon * max(0.15, 1.0 - it / args.iterations)
-        X, y = generate(args.games, model.w, epsilon, args.workers, seed)
+        X, y = generate(args.games, model.w, epsilon, args.workers, seed,
+                        args.deck_a, args.deck_b)
         seed += args.games
         if len(X) == 0:
             print(f"{it:>4}  no completed games -- check the action limit")
             continue
 
         loss = model.fit(X, y)
-        vs_greedy = evaluate(model.w, args.eval_games, "greedy", args.workers)
-        vs_random = evaluate(model.w, args.eval_games, "random", args.workers)
+        vs_greedy = evaluate(model.w, args.eval_games, "greedy", args.workers,
+                             deck_a=args.deck_a, deck_b=args.deck_b)
+        vs_random = evaluate(model.w, args.eval_games, "random", args.workers,
+                             deck_a=args.deck_a, deck_b=args.deck_b)
         history.append(vs_greedy)
         elapsed = time.perf_counter() - started
         print(f"{it:>4} {len(X):>8,} {loss:>7.4f} {vs_greedy:>9.1%} {vs_random:>9.1%} {elapsed:>6.1f}")
@@ -245,6 +303,15 @@ def main() -> int:
     print(f"\nsaved {MODEL_PATH}")
     if history:
         print(f"vs greedy: {history[0]:.1%} -> {history[-1]:.1%} (best {max(history):.1%})")
+
+    if args.deck_a != args.deck_b:
+        wins, decided = head_to_head(
+            model.w, args.eval_games, args.workers, args.deck_a, args.deck_b
+        )
+        if decided:
+            print(f"\nboth seats played by the model ({decided} games):")
+            print(f"  {args.deck_a}: {wins / decided:.1%}   "
+                  f"{args.deck_b}: {1 - wins / decided:.1%}")
     return 0
 
 
