@@ -26,6 +26,13 @@ NON_DECK_CARD_TYPES = {"HERO", "HERO_POWER", "PLAYER", "GAME", "ENCHANTMENT"}
 # merely *offered* to them, not played -- and two of every three never will be.
 COMMITTED_ZONES = {ZONE_PLAY, ZONE_GRAVEYARD, ZONE_SECRET}
 
+# Some minions grant Taunt to the *other* player's whole board via an aura.
+# Hearthstone does not set the TAUNT tag on the affected minions, so reading
+# the tag alone reports them as attackable and a "face is open" read is wrong.
+# This cost a lethal: Scaled Lancer was in play, every enemy minion had Taunt,
+# and only the one printed Taunt showed up in the state.
+ENEMY_TAUNT_AURA_TEXT = "all enemy minions have taunt"
+
 
 @dataclass
 class Entity:
@@ -86,6 +93,10 @@ class BoardMinion:
     rush: bool = False
     charge: bool = False
     summoned_this_turn: bool = False
+    taunt_from_aura: bool = False
+    """Taunt granted by an enemy minion's aura rather than printed on this card.
+    Worth distinguishing: killing the aura source removes it from every minion
+    at once, which can open the whole board in a single trade."""
 
     @property
     def can_attack_face(self) -> bool:
@@ -110,7 +121,7 @@ class BoardMinion:
         notes = [
             k
             for k, on in (
-                ("Taunt", self.taunt),
+                ("Taunt (from enemy aura)" if self.taunt_from_aura else "Taunt", self.taunt),
                 ("Divine Shield", self.divine_shield),
                 ("Stealth", self.stealth),
                 ("Frozen", self.frozen),
@@ -313,6 +324,16 @@ class GameState:
     def hand_size(self, player_id: int | None) -> int:
         return len(self._entities_in(ZONE_HAND, player_id))
 
+    def _grants_enemy_taunt(self, player_id: int | None) -> bool:
+        """Does this player have a minion giving the OTHER side's board Taunt?"""
+        if player_id is None:
+            return False
+        for entity in self._entities_in(ZONE_PLAY, player_id):
+            card = self.card_for(entity)
+            if card and card.text and ENEMY_TAUNT_AURA_TEXT in card.text.lower():
+                return True
+        return False
+
     def board(self, player_id: int | None) -> list[BoardMinion]:
         minions = [
             e
@@ -320,6 +341,11 @@ class GameState:
             if e.card_type == "MINION"
         ]
         minions.sort(key=lambda e: e.int_tag("ZONE_POSITION", 99))
+
+        # An aura on the opposing board can give every one of these minions
+        # Taunt without setting their TAUNT tag.
+        other = self.opponent_player_id if player_id == self.local_player_id else self.local_player_id
+        aura_taunt = self._grants_enemy_taunt(other)
 
         result = []
         for entity in minions:
@@ -337,7 +363,8 @@ class GameState:
                     health=max_health - damage,
                     max_health=max_health,
                     position=entity.int_tag("ZONE_POSITION"),
-                    taunt=entity.int_tag("TAUNT") == 1,
+                    taunt=entity.int_tag("TAUNT") == 1 or aura_taunt,
+                    taunt_from_aura=aura_taunt and entity.int_tag("TAUNT") != 1,
                     divine_shield=entity.int_tag("DIVINE_SHIELD") == 1,
                     stealth=entity.int_tag("STEALTH") == 1,
                     frozen=entity.int_tag("FROZEN") == 1,
@@ -418,11 +445,17 @@ class GameState:
         return self.in_game and self.step in ("BEGIN_MULLIGAN", "MULLIGAN")
 
     def mulligan_hand(self) -> list[Card | None]:
-        """The cards you are being offered, excluding The Coin."""
+        """The cards you are being offered, in left-to-right order.
+
+        The Coin is in hand during the mulligan but is not one of the cards you
+        choose between, so it must be excluded or every mark is shifted by one.
+        There is a separate Coin printing per expansion (AT_COIN, BAR_COIN1,
+        CATA_COIN2, ...), so match on the name rather than any single id.
+        """
         return [
             card
             for card in self.hand(self.local_player_id)
-            if card is None or card.card_id != "GAME_005"
+            if card is None or card.name != "The Coin"
         ]
 
     def is_local_turn(self) -> bool:

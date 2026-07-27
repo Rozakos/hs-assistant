@@ -147,6 +147,40 @@ class InGameOverlay:
             self.window.attributes("-topmost", True)
             self._visible = True
 
+    def show_hand_marks(self, marks: dict[int, tuple[str, str]]) -> None:
+        """Mark cards in hand by index: {0: ("play", "1"), 3: ("hold", "")}.
+
+        Index is left-to-right, matching the order the log reports the hand in.
+        """
+        if not marks or not self._follow_game():
+            self.hide()
+            return
+
+        self._ensure_styles()
+        self.canvas.delete("all")
+
+        width = self._region["width"]
+        height = self._region["height"]
+        count = max(marks) + 1
+        spots = geometry.hand_card_centres(count, width, height)
+        radius = geometry.hand_mark_radius(width, height)
+
+        for index, (kind, label) in sorted(marks.items()):
+            if index >= len(spots):
+                continue
+            cx, cy = spots[index]
+            colour = {"play": GOOD, "hold": BAD}.get(kind, GOOD)
+            self._ring(cx, cy, radius, colour, label or ("✓" if kind == "play" else "✕"))
+
+        if not self._visible:
+            self.window.deiconify()
+            self.window.attributes("-topmost", True)
+            self._visible = True
+
+    def show_hand_grid(self, count: int) -> None:
+        """Numbered rings at the computed hand positions, for calibration."""
+        self.show_hand_marks({i: ("play", str(i + 1)) for i in range(count)})
+
     def show_debug_grid(self) -> None:
         """Draw the calibration reference: card centres for 3 and 4 cards.
 

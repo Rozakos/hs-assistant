@@ -98,3 +98,58 @@ def mulligan_card_centres(count: int, width: int, height: int) -> list[tuple[int
 
 def mulligan_mark_radius(width: int, height: int) -> int:
     return max(18, round(render_rect(width, height).width * MULLIGAN_RADIUS))
+
+
+# --- hand ------------------------------------------------------------------
+#
+# The in-game hand fans along an arc: cards are centred on a fixed point, the
+# gap between them shrinks as the hand grows, and the middle cards sit higher
+# than the ends. Measured from calibration frames on a 1920x1080 client rect
+# by reading mana-gem centres against a pixel ruler:
+#
+#   4 cards  gems at 655, 795, 940, 1085          pitch 143, mid 870
+#   8 cards  gems at 620, 690, 762, 833, 906,
+#                    978, 1050, 1122              pitch  72, mid 871
+#
+# pitch * n is 572 in both cases, so the fan has a fixed total sweep and the
+# gap is simply divided among however many cards are held.
+#
+# NOTE: this is fitted from two hand sizes. It has NOT been checked against a
+# live game -- run `python main.py --calibrate hand` and confirm the rings land
+# on the cards before trusting it. Automated gem detection across the full
+# frame set was too unreliable to widen the fit (a fixed UI element at x~1235
+# is detected in nearly every frame), so these came from reading two rulers.
+
+HAND_MID_X = 870 / 1920      # 0.4531 -- the fan is centred left of screen centre
+HAND_SWEEP = 572 / 1920      # 0.2979 -- pitch * card count, constant
+HAND_Y = 975 / 1080          # 0.9028 -- gem row at the middle of the fan
+HAND_ARC_RISE = 62 / 1080    # 0.0574 -- how much lower the outermost card sits
+HAND_RADIUS = 0.026
+
+
+def hand_card_centres(count: int, width: int, height: int) -> list[tuple[int, int]]:
+    """Mana-gem centres of the cards in hand, left to right.
+
+    Returns [] for an empty hand. The y follows the fan arc, so the outermost
+    cards sit lower than the middle ones.
+    """
+    if count <= 0:
+        return []
+
+    rect = render_rect(width, height)
+    pitch = HAND_SWEEP / count
+    first = -(count - 1) / 2
+
+    spots = []
+    for i in range(count):
+        offset = first + i
+        # Normalised distance from the middle of the fan, 0 at centre, 1 at edge.
+        edge = abs(offset) / max((count - 1) / 2, 1)
+        spots.append(
+            rect.at(HAND_MID_X + offset * pitch, HAND_Y + HAND_ARC_RISE * edge * edge)
+        )
+    return spots
+
+
+def hand_mark_radius(width: int, height: int) -> int:
+    return max(12, round(render_rect(width, height).width * HAND_RADIUS))

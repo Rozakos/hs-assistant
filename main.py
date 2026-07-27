@@ -149,7 +149,7 @@ def cmd_import_decks(path: Path) -> int:
     return 0
 
 
-def cmd_calibrate(seconds: float) -> int:
+def cmd_calibrate(seconds: float, what: str = "mulligan") -> int:
     """Draw the computed mulligan spots over the live game so they can be checked.
 
     Green rings are the 3-card layout, red the 4-card one. Compare them against
@@ -206,10 +206,13 @@ def main() -> int:
     parser.add_argument(
         "--calibrate",
         nargs="?",
-        type=float,
-        const=20.0,
-        metavar="SECONDS",
-        help="draw the computed mulligan marks over the live game to check them",
+        const="mulligan",
+        metavar="mulligan|hand",
+        help="draw the computed card marks over the live game to check them",
+    )
+    parser.add_argument(
+        "--calibrate-seconds", type=float, default=20.0,
+        help="how long the calibration overlay stays up (default 20)",
     )
     args = parser.parse_args()
 
@@ -226,7 +229,7 @@ def main() -> int:
         print(f"Refreshed card database: {len(db):,} cards")
         return 0
     if args.calibrate is not None:
-        return cmd_calibrate(args.calibrate)
+        return cmd_calibrate(args.calibrate_seconds, args.calibrate)
     if args.import_decks:
         return cmd_import_decks(args.import_decks)
     if args.install_logs:

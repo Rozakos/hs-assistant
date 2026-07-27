@@ -159,19 +159,27 @@ _Last updated: 2026-07-26._
 - [x] Overlay docking, hover tooltips, opponent panel
 - [x] Coach mode end-to-end over several full games
 
+- [x] **Mulligan keep/toss circles drawn on the cards** — measured, verified
+      on screen. `geometry.py` + `ingame.py`.
+- [x] Plan freshness: drafts written during the opponent's turn are labelled
+      and greyed rather than passing as final
+- [x] Board card text, Rush vs Charge, aura-granted Taunt
+
 ### Not done
-- [ ] **In-game arrows / mulligan circles.** 16 calibration frames collected
-      (hand sizes 2–9) in `captures/calibration/`; the geometry has not been
-      fitted yet. Mulligan is the right first target — 3–4 evenly spaced cards
-      versus a fanned hand.
-- [ ] Board card **text** in the prompt. Hand and deck get full rules text;
-      board minions are name + stats only. This caused a real misplay
-      (see Lightshower Elemental below).
-- [ ] Rush vs Charge distinction in `BoardMinion.can_attack`.
+- [ ] **In-game hand marks.** The fan geometry is fitted (`hand_card_centres`,
+      within 3px at hand sizes 4 and 8) but **not verified against a live
+      game** — the one attempt was blocked by another window covering the
+      board. Run `python main.py --calibrate hand`, confirm ring *n* sits on
+      card *n*, then wire it into `_pump_plan`. It is deliberately not in the
+      tick loop until that check passes.
 - [ ] Live API mode has never run — no key on this machine, so the response
       path (`usage`, `stop_reason`, plan parsing) is written to the SDK
-      contract but unexercised.
+      contract but unexercised. **This is also the fix for mulligan-circle
+      latency**: in coach mode the circles only appear once a human writes the
+      plan, which is usually after the mulligan has closed.
 - [ ] Post-game review mode; win-rate tracking per archetype.
+- [ ] Other auras. Only "all enemy minions have Taunt" is handled; anything
+      else that grants keywords without setting the tag will read wrong.
 
 ## Bugs found by playing (all fixed)
 
@@ -199,11 +207,22 @@ These are advice errors, not code errors, but they're the ones that cost games:
 - **Read the card text before recommending a play.** Killing *Lightshower
   Elemental* healed the opponent 8 (`Deathrattle: Restore 8 Health`) and turned
   a lethal turn into a 4-point swing the wrong way. The DB had the text; it
-  wasn't checked. Board minions not carrying rules text in the prompt is the
-  systemic fix (see Not done).
+  wasn't checked. Fixed systemically: board minions now carry rules text.
+- **Apply a card's effect consistently, to every minion it touches.** With
+  *Scaled Lancer* (`All enemy minions have Taunt`) in play, a lethal was called
+  on the basis that only one enemy minion showed `[Taunt]`. The aura was
+  reasoned about for the Lancer's own death and ignored for everything else.
+  Every attack got walled and the game was lost from a winning board.
+  `_grants_enemy_taunt` now handles it, but the lesson generalises: if a card
+  says it affects all minions, check what the state says about *all* of them.
 - **Rush ≠ Charge.** Rush minions cannot attack face the turn they're played.
+  Now surfaced explicitly in the board line.
 - **Check `[can't attack]` before writing an attack step.** It's in the state.
 - **Check mana before writing the first line**, not after.
+- **A plan written during the opponent's turn is a draft.** Against a deck that
+  resets the board it will be wrong more often than right — five consecutive
+  prepared lethals were invalidated in one game. Re-read the state at turn
+  start and commit only then.
 - **Don't call a game lost from one wiped board.** A deck that generates
   (Void Souls, Dreadseeds) rebuilds from empty; a concede was recommended at
   5 hp and the position turned into a winning one two turns later.
