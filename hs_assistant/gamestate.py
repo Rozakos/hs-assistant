@@ -83,6 +83,20 @@ class BoardMinion:
     stealth: bool
     frozen: bool
     can_attack: bool
+    rush: bool = False
+    charge: bool = False
+    summoned_this_turn: bool = False
+
+    @property
+    def can_attack_face(self) -> bool:
+        """Rush is not Charge: a Rush minion can hit minions the turn it lands,
+        but not the enemy hero. Getting this wrong turns a planned lethal into
+        an illegal click, so it is tracked separately from can_attack."""
+        if not self.can_attack:
+            return False
+        if self.summoned_this_turn and self.rush and not self.charge:
+            return False
+        return True
 
     def describe(self, with_text: bool = False) -> str:
         """One line for the prompt.
@@ -105,6 +119,8 @@ class BoardMinion:
         ]
         if not self.can_attack:
             notes.append("can't attack")
+        elif not self.can_attack_face:
+            notes.append("RUSH - minions only, CANNOT hit face this turn")
         suffix = f" [{', '.join(notes)}]" if notes else ""
 
         line = f"{name} {self.attack}/{self.health}{suffix}"
@@ -309,9 +325,13 @@ class GameState:
         for entity in minions:
             max_health = entity.int_tag("HEALTH")
             damage = entity.int_tag("DAMAGE")
+            card = self.card_for(entity)
+            # Keywords live on the tag when granted mid-game, and in the card
+            # text when printed on the card. Check both.
+            text = (card.text or "") if card else ""
             result.append(
                 BoardMinion(
-                    card=self.card_for(entity),
+                    card=card,
                     card_id=entity.card_id,
                     attack=entity.int_tag("ATK"),
                     health=max_health - damage,
@@ -323,6 +343,9 @@ class GameState:
                     frozen=entity.int_tag("FROZEN") == 1,
                     can_attack=entity.int_tag("EXHAUSTED") == 0
                     and entity.int_tag("NUM_ATTACKS_THIS_TURN") < 1 + entity.int_tag("WINDFURY"),
+                    rush=entity.int_tag("RUSH") == 1 or "Rush" in text,
+                    charge=entity.int_tag("CHARGE") == 1 or "Charge" in text,
+                    summoned_this_turn=entity.int_tag("NUM_TURNS_IN_PLAY") == 0,
                 )
             )
         return result

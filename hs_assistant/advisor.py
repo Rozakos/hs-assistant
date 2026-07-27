@@ -38,6 +38,9 @@ Rules for your answer:
   six words -- damage arithmetic or the reason, e.g. "kills it, survives 5/1".
 - Attacks are separate steps from plays. Order them exactly as they should be
   clicked, including trades before or after developing.
+- Before writing any attack step, check the minion's own line in the state.
+  "can't attack" means it cannot attack at all this turn. A minion marked
+  RUSH can attack minions but NOT the enemy hero -- never send one to face.
 - End with an `end_turn` step only when mana is deliberately left unspent.
 - `mana_spent` must not exceed the mana available. Check it before answering.
 - `watch_for`: opponent cards this line plays around. Empty list if none.
