@@ -2,3 +2,11 @@ anthropic>=0.120.0
 mss>=10.0.0
 requests>=2.31.0
 Pillow>=10.0.0
+
+# Simulator and self-play training (sim/).
+numpy>=2.0
+
+# torch is installed from the CPU index so it does not pull a multi-GB CUDA
+# build. This machine has no GPU:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+torch>=2.0

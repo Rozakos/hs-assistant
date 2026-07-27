@@ -97,13 +97,24 @@ class BoardMinion:
     """Taunt granted by an enemy minion's aura rather than printed on this card.
     Worth distinguishing: killing the aura source removes it from every minion
     at once, which can open the whole board in a single trade."""
+    dormant: bool = False
+    """Asleep: on the board but not really in play. A dormant minion cannot
+    attack, cannot be attacked or targeted, and its Taunt does not wall
+    anything. The log states this outright via the DORMANT and UNTOUCHABLE
+    tags -- it was previously only visible as prose in the card text, which
+    meant the whole Dreadseed package read as a live board."""
+
+    @property
+    def attackable(self) -> bool:
+        """Can the opponent's attackers actually pick this as a target?"""
+        return not self.dormant
 
     @property
     def can_attack_face(self) -> bool:
         """Rush is not Charge: a Rush minion can hit minions the turn it lands,
         but not the enemy hero. Getting this wrong turns a planned lethal into
         an illegal click, so it is tracked separately from can_attack."""
-        if not self.can_attack:
+        if self.dormant or not self.can_attack:
             return False
         if self.summoned_this_turn and self.rush and not self.charge:
             return False
@@ -121,6 +132,7 @@ class BoardMinion:
         notes = [
             k
             for k, on in (
+                ("DORMANT - cannot attack, be attacked or be targeted", self.dormant),
                 ("Taunt (from enemy aura)" if self.taunt_from_aura else "Taunt", self.taunt),
                 ("Divine Shield", self.divine_shield),
                 ("Stealth", self.stealth),
@@ -373,12 +385,32 @@ class GameState:
                     rush=entity.int_tag("RUSH") == 1 or "Rush" in text,
                     charge=entity.int_tag("CHARGE") == 1 or "Charge" in text,
                     summoned_this_turn=entity.int_tag("NUM_TURNS_IN_PLAY") == 0,
+                    dormant=entity.int_tag("DORMANT") == 1
+                    or entity.int_tag("UNTOUCHABLE") == 1,
                 )
             )
         return result
 
     def secrets(self, player_id: int | None) -> list[Card | None]:
         return [self.card_for(e) for e in self._entities_in(ZONE_SECRET, player_id)]
+
+    def hero_power(self, player_id: int | None) -> tuple[Card | None, int, bool]:
+        """(card, cost, already used this turn) for a player's hero power.
+
+        Easy to forget and always available, which makes it the most commonly
+        missed point of damage or value in a turn -- especially on a turn where
+        nothing in hand is castable.
+        """
+        if player_id is None:
+            return (None, 0, False)
+        for entity in self._entities_in(ZONE_PLAY, player_id):
+            if entity.card_type != "HERO_POWER":
+                continue
+            card = self.card_for(entity)
+            cost = entity.int_tag("COST", card.cost if card and card.cost is not None else 2)
+            used = entity.int_tag("EXHAUSTED") == 1
+            return (card, cost, used)
+        return (None, 0, False)
 
     def hero(self, player_id: int | None) -> Entity | None:
         player = self.players.get(player_id) if player_id is not None else None

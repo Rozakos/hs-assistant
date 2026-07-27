@@ -92,6 +92,7 @@ tkinter event loop.
 | `matchup.py` | Rule-based archetype scoring, plus `unseen` — the prediction of what they still hold. |
 | `importer.py` | Builds `data/archetypes.json` from pasted decklists. Works out signature vs common cards itself. |
 | `advisor.py` | Builds the prompt, calls Claude with **structured output**, writes the resulting `Plan`. |
+| `solver.py` | Exact enumeration of this turn's attacks. Lethal first, then trades. See below. |
 | `plan.py` | `Plan`/`Step` model + JSON schema. The contract between advisor and UI. |
 | `snapshot.py` | Renders state to `state/current.txt`. Powers coach mode and is the debug view of what the model was told. |
 | `art.py` | Card tiles from HearthstoneJSON's CDN, cached to `data/tiles/`, downloaded on worker threads. |
@@ -133,6 +134,75 @@ tkinter event loop.
 - **Non-blocking**: `tick()` never blocks. Claude calls run on a worker thread
   and post back through a queue.
 
+## The combat solver (`solver.py`)
+
+Every expensive coaching mistake in this project was arithmetic, not judgement:
+a lethal called through five aura-granted Taunts, Rush minions pointed at the
+face. Those are not opinions, so they are no longer left to one.
+
+`solve_state()` enumerates every legal assignment of attackers to targets with
+Taunt, Rush, Divine Shield and dormancy enforced, and its verdict is injected
+into the prompt as `SOLVED COMBAT`. Two objectives, in order:
+
+1. **Lethal** — maximise face damage, ignore what dies getting there.
+2. **Otherwise** — maximise trade value (`TRADE_WEIGHT` = 2 stat points per
+   point of face damage). Break-even trades are declined; the bodies are worth
+   more than the swap.
+
+Taunt is re-checked *at the moment of each attack*, so killing the last Taunt
+mid-sequence correctly opens the face for attackers that have not swung yet.
+That ordering is why it is a search and not a sum.
+
+It excludes weapons (not tracked yet), so its face damage is a **floor**.
+
+## The simulator (`sim/`)
+
+A headless, deterministic Hearthstone for self-play training. No graphics, no
+network — a game costs microseconds, so thousands run in parallel.
+
+| File | Responsibility |
+| --- | --- |
+| `sim/game.py` | Engine: mana, fatigue, Taunt/Rush/Charge, Divine Shield, Lifesteal, Windfury, dormancy, weapons, battlecries, deathrattles, hero powers, armor. Plus `clone()`. |
+| `sim/cards.py` | Card defs as data + effect primitives. Two decklists. |
+| `sim/agents.py` | `RandomAgent`, `GreedyAgent` — the baselines to beat. |
+| `sim/arena.py` | Parallel match runner. `python -m sim.arena --games 20000` |
+| `sim/importer.py` | Auto-imports playable cards from the real DB; reports per-deck coverage. |
+| `sim/features.py` | Position → 39-float vector, always from one player's perspective. |
+| `sim/learn.py` | Self-play training. `python -m sim.learn --iterations 20 --games 500` |
+
+**Throughput: ~3,600 games/sec on 12 workers.** Data generation is not the
+bottleneck; card coverage is.
+
+### Afterstate evaluation
+
+The action space changes shape every turn, so a fixed-width policy head does
+not fit. Instead the agent applies each legal action to a `clone()`, encodes the
+resulting position, and picks the best-scoring one — the TD-Gammon trick. This
+puts `clone()` in the hottest loop in training, which is why it is hand-written
+rather than `copy.deepcopy`.
+
+### What the card pool actually costs
+
+Measured, not guessed:
+
+- 35,320 cards in the DB, but **60% of card texts appear exactly once**. There
+  is no template shortcut — 500 hand-written patterns would cover 22%.
+- Only **522** collectible minions are keyword-only; `sim/importer.py`
+  auto-imports **131** of them into the pool.
+- **The real Void DH deck is 70% playable** (21/30). The gap is six distinct
+  cards, needing two engine features: **Discover** and **start-of-turn
+  triggers**.
+
+Restricting the pool is not a compromise, it is the only viable path. Run
+`python -m sim.importer --deck <file>` to price any decklist before committing.
+
+### Not yet real
+
+Opponent decklists. `archetypes.json` holds 6-8 *signature* cards per archetype
+— enough to identify a deck, not to play one. `FACE_HUNTER` in `sim/cards.py`
+is a hand-made approximation, which is why Void DH "wins" that matchup 87%.
+**That number is a fidelity artifact, not a result.**
+
 ## Modes
 
 **API mode** (`use_api: true`) — the app calls Claude itself each turn and
@@ -145,7 +215,7 @@ verify the tracker before spending tokens, and still the best debugging view.
 
 ## Status
 
-_Last updated: 2026-07-26._
+_Last updated: 2026-07-27._
 
 ### Working, verified against real games
 - [x] Log pipeline: `log.config` install, tailing, rotation, stall detection
@@ -161,6 +231,9 @@ _Last updated: 2026-07-26._
 
 - [x] **Mulligan keep/toss circles drawn on the cards** — measured, verified
       on screen. `geometry.py` + `ingame.py`.
+- [x] Dormancy read from the log (`DORMANT` / `UNTOUCHABLE`)
+- [x] **Combat solver** — exact enumeration, 19 tests, wired into the prompt
+- [x] **Simulator + self-play training** — 42 engine tests, ~3,600 games/sec
 - [x] Plan freshness: drafts written during the opponent's turn are labelled
       and greyed rather than passing as final
 - [x] Board card text, Rush vs Charge, aura-granted Taunt
@@ -177,6 +250,13 @@ _Last updated: 2026-07-26._
       contract but unexercised. **This is also the fix for mulligan-circle
       latency**: in coach mode the circles only appear once a human writes the
       plan, which is usually after the mulligan has closed.
+- [ ] **Real opponent decklists** for the simulator. The single biggest
+      fidelity gap — see "Not yet real" above.
+- [ ] **Discover and start-of-turn triggers** in the engine. Those two features
+      plus four card hooks take the real deck from 70% to 100%.
+- [ ] **Weapons in `gamestate.py`.** Not tracked at all, so `snapshot.py` never
+      shows an equipped weapon and the solver has to treat hero attack as 0.
+      Cost a real heal mid-game: the Axe was equipped and never swung.
 - [ ] Post-game review mode; win-rate tracking per archetype.
 - [ ] Other auras. Only "all enemy minions have Taunt" is handled; anything
       else that grants keywords without setting the tag will read wrong.
@@ -199,6 +279,12 @@ _Last updated: 2026-07-26._
 9. **Zone.log killed the log feed** — see the size-cap section.
 10. **Mulligan never triggered a snapshot** — `step` wasn't in
     `snapshot.signature()`, so the mulligan phase didn't register as a change.
+11. **Dormancy was never tracked.** The log says it outright via the `DORMANT`
+    and `UNTOUCHABLE` tags, but nothing read them — the whole Dreadseed package
+    read as a live board. A dormant minion cannot attack, be attacked, or be
+    targeted, and **its Taunt walls nothing**, so this both invented illegal
+    targets and hid lethals behind Taunts that did not exist. Found by the
+    solver proposing an attack on a sleeping minion during a replay.
 
 ## Coaching mistakes worth not repeating
 

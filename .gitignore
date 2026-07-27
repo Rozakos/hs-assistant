@@ -17,3 +17,7 @@ __pycache__/
 venv/
 .vscode/
 .idea/
+
+# Trained simulator weights and generated decklists (regenerable)
+data/sim_value.npz
+sim/_deck_*.txt

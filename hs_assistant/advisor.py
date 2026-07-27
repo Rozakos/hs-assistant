@@ -15,11 +15,12 @@ from pathlib import Path
 
 import anthropic
 
-from .cards import Card
+from .cards import Card, clean_card_text
 from .config import Config
 from .decks import TrackedDeck
 from .gamestate import GameState
 from . import plan as plan_mod
+from . import solver
 from .matchup import Matchup
 
 SYSTEM_PROMPT = """You are a Hearthstone coach watching a live game over the \
@@ -43,6 +44,15 @@ Rules for your answer:
   RUSH can attack minions but NOT the enemy hero -- never send one to face.
 - End with an `end_turn` step only when mana is deliberately left unspent.
 - `mana_spent` must not exceed the mana available. Check it before answering.
+- The HERO POWER is a play. Consider it every single turn, and especially when
+  leftover mana would otherwise go unspent -- use action "hero_power". It is
+  the most commonly missed damage in a turn.
+- The SOLVED COMBAT block is enumerated, not estimated: every legal assignment
+  of attackers to targets was searched with Taunt, Rush and Divine Shield
+  enforced. Reproduce its ordering rather than inventing your own. If it does
+  not say LETHAL, there is no lethal from attacks alone -- only claim one if a
+  spell or hero power you are spending this turn closes the gap, and show the
+  arithmetic. It excludes weapons, so its face damage is a floor, never a cap.
 - `watch_for`: opponent cards this line plays around. Empty list if none.
 - NEVER offer alternatives. Weigh the branches internally and emit only the
   winner. There is no field for options because there must not be any.
@@ -126,6 +136,14 @@ def describe_state(state: GameState, matchup: Matchup) -> str:
         f"{my_mana}/{my_crystals} mana available, {plural(state.deck_count(me), 'card')} in deck.",
     ]
 
+    power, power_cost, power_used = state.hero_power(me)
+    if power is not None:
+        status = "ALREADY USED this turn" if power_used else "available"
+        lines.append(
+            f"Your hero power: ({power_cost}) {power.name} — {status}"
+            + (f" — {clean_card_text(power.text)}" if power.text else "")
+        )
+
     hand = state.hand(me)
     lines.append(
         f"Your hand ({len(hand)}), in left-to-right order. Only position 1 and "
@@ -155,6 +173,13 @@ def describe_state(state: GameState, matchup: Matchup) -> str:
         f"{plural(state.hand_size(them), 'card')} in hand, "
         f"{plural(state.deck_count(them), 'card')} in deck.",
     ]
+
+    their_power, their_cost, _ = state.hero_power(them)
+    if their_power is not None:
+        lines.append(
+            f"Opponent hero power: ({their_cost}) {their_power.name}"
+            + (f" — {clean_card_text(their_power.text)}" if their_power.text else "")
+        )
 
     their_board = state.board(them)
     lines.append(f"Opponent board ({len(their_board)}):")
@@ -190,6 +215,35 @@ def describe_state(state: GameState, matchup: Matchup) -> str:
     if my_fatigue:
         lines.append(f"You are in fatigue ({my_fatigue} damage per draw).")
 
+    if not state.in_mulligan and state.is_local_turn():
+        lines += ["", describe_attacks(state)]
+
+    return "\n".join(lines)
+
+
+def describe_attacks(state: GameState) -> str:
+    """The solver's verdict on this turn's combat.
+
+    This is enumerated, not reasoned about: every legal assignment of attackers
+    to targets is searched with Taunt, Rush and Divine Shield enforced. It is
+    here because the expensive mistakes in this project were all arithmetic --
+    a lethal called through five aura-granted Taunts, Rush minions pointed at
+    the face. Those are not judgement calls and should not be left to one.
+    """
+    verdict = solver.solve_state(state)
+
+    header = "SOLVED COMBAT (exact enumeration; weapons not modelled, so this is a FLOOR):"
+    if not verdict.swings:
+        return header + "\n  No attack is worth making this turn."
+
+    lines = [header]
+    if verdict.lethal:
+        lines.append(f"  *** LETHAL ON BOARD -- {verdict.face_damage} damage to face ***")
+    for swing in verdict.swings:
+        note = f"  ({swing.note})" if swing.note else ""
+        lines.append(f"  - {swing.attacker} -> {swing.target}{note}")
+    if not verdict.lethal:
+        lines.append(f"  Face damage available from attacks: {verdict.face_damage}")
     return "\n".join(lines)
 
 
