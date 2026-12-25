@@ -1,6 +1,7 @@
 """Entry point for the Hearthstone assistant.
 
-    python main.py --install-logs     write log.config, then restart Hearthstone
+    python main.py --install-logs     add our sections to log.config, then restart Hearthstone
+    python main.py --unlimit-logs     remove Hearthstone's log size cap
     python main.py --check            verify the setup without launching the UI
     python main.py                    run the overlay
     python main.py --replay <file>    parse a saved Power.log and dump the state
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import traceback
 from pathlib import Path
 
 from hs_assistant import cards, logconfig
@@ -21,26 +23,67 @@ from hs_assistant.powerlog import PowerLogParser
 
 def cmd_install_logs(config: Config) -> int:
     path = config.log_config_path
+    existed = path.exists()
     if logconfig.install(path):
         print(f"Wrote {path}")
+        if existed:
+            print(f"Other sections were kept; the old file is {path.name}.bak")
         print("Restart Hearthstone — it only reads this file at startup.")
     else:
         print(f"Already configured: {path}")
     return 0
 
 
+def cmd_unlimit_logs(config: Config) -> int:
+    if not config.hearthstone_dir:
+        print("Hearthstone install not found — set hearthstone_dir in config.json.")
+        return 1
+    path = logconfig.client_config_path(config.hearthstone_dir)
+    try:
+        changed = logconfig.unlimit_logs(config.hearthstone_dir)
+    except OSError as exc:
+        print(f"Could not write {path}: {exc}")
+        print("Run this command once from an administrator prompt.")
+        return 1
+    print(f"{'Removed the log size cap in' if changed else 'Already unlimited:'} {path}")
+    if changed:
+        print("Restart Hearthstone for it to take effect.")
+    return 0
+
+
 def cmd_check(config: Config) -> int:
     ok = True
+
+    if config.load_error:
+        ok = False
+        print(f"config.json         : BROKEN, defaults in use — {config.load_error}")
 
     print(f"Hearthstone install : {config.hearthstone_dir or 'NOT FOUND'}")
     if not config.hearthstone_dir:
         ok = False
+        print('                      -> set "hearthstone_dir" in config.json')
 
-    installed = logconfig.is_installed(config.log_config_path)
-    print(f"log.config          : {'installed' if installed else 'MISSING'} ({config.log_config_path})")
-    if not installed:
+    problems = logconfig.problems(config.log_config_path)
+    print(f"log.config          : {'MISSING or incomplete' if problems else 'installed'} "
+          f"({config.log_config_path})")
+    if problems:
         ok = False
+        for problem in problems:
+            print(f"                      {problem}")
         print("                      -> run: python main.py --install-logs")
+    else:
+        extra = logconfig.enabled_sections(config.log_config_path) - set(logconfig.SECTIONS)
+        if extra:
+            print(f"                      also on (another tool's, left alone): {', '.join(sorted(extra))}")
+
+    if config.hearthstone_dir:
+        limit = logconfig.size_limit(config.hearthstone_dir)
+        if limit == "-1":
+            print("Log size cap        : removed (client.config)")
+        else:
+            shown = f"{limit} (client.config)" if limit else "Hearthstone's default"
+            print(f"Log size cap        : {shown} — logging can stop mid-session")
+            print("                      -> optional: python main.py --unlimit-logs")
 
     session = newest_session_dir(config.logs_dir)
     print(f"Newest log session  : {session.name if session else 'NONE'}")
@@ -74,14 +117,40 @@ def cmd_check(config: Config) -> int:
         print(f"Card database       : FAILED ({exc})")
         ok = False
 
-    import os
+    try:
+        _check_claude(config)
+    except ImportError as exc:
+        print(f"Python packages     : MISSING ({exc.name}) -> pip install -r requirements.txt")
+        ok = False
 
-    has_key = bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
-    print(f"Anthropic credential: {'env var set' if has_key else 'no env var (will try ant auth profile)'}")
-    print(f"Model               : {config.model} (effort={config.effort})")
+    print(f"Screen capture      : frames {'on' if config.capture_enabled else 'off'}, "
+          f"calibration {'on' if config.capture_calibration else 'off'}")
 
     print("\nReady." if ok else "\nSetup incomplete — see the items above.")
     return 0 if ok else 1
+
+
+def _check_claude(config: Config) -> None:
+    """Which way to Claude is available. Nothing is sent and nothing billed."""
+    from hs_assistant import claude_cli
+    from hs_assistant.advisor import Advisor
+
+    advisor = Advisor(config)
+    command = claude_cli.find_claude()
+    print(f"API credential      : {'found' if advisor.has_api_credential() else 'none'}")
+    print(f"Claude Code command : {command or 'not found'}")
+    if config.use_claude == "off":
+        print("Claude              : off — coach mode (the local plan still works)")
+        return
+    route = advisor.route()
+    name = {
+        "api": "Anthropic API",
+        "claude_code": "Claude Code (uses your Claude usage limits)",
+        None: "UNAVAILABLE — set ANTHROPIC_API_KEY, run `ant auth login`, or install Claude Code",
+    }[route]
+    when = "every turn" if config.use_claude == "auto" else "when you press Ask"
+    print(f"Claude              : {name}" + (f"; {when}" if route else ""))
+    print(f"Model               : {config.model} (effort={config.effort})")
 
 
 def cmd_replay(config: Config, path: Path) -> int:
@@ -187,6 +256,11 @@ def cmd_calibrate(seconds: float, what: str = "mulligan") -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Hearthstone assistant")
     parser.add_argument("--install-logs", action="store_true", help="write log.config and exit")
+    parser.add_argument(
+        "--unlimit-logs",
+        action="store_true",
+        help="remove Hearthstone's log size cap (edits client.config) and exit",
+    )
     parser.add_argument("--check", action="store_true", help="verify setup and exit")
     parser.add_argument("--replay", type=Path, help="parse a saved Power.log and print the state")
     parser.add_argument("--refresh-cards", action="store_true", help="force a card database download")
@@ -218,7 +292,7 @@ def main() -> int:
 
     config = Config.load()
     if args.no_api:
-        config.use_api = False
+        config.use_claude = "off"
     if args.effort:
         config.effort = args.effort
     if args.model:
@@ -232,8 +306,11 @@ def main() -> int:
         return cmd_calibrate(args.calibrate_seconds, args.calibrate)
     if args.import_decks:
         return cmd_import_decks(args.import_decks)
-    if args.install_logs:
-        return cmd_install_logs(config)
+    if args.install_logs or args.unlimit_logs:
+        status = cmd_install_logs(config) if args.install_logs else 0
+        if args.unlimit_logs:
+            status = cmd_unlimit_logs(config) or status
+        return status
     if args.check:
         return cmd_check(config)
     if args.replay:
@@ -246,7 +323,7 @@ def main() -> int:
         print("log.config is not installed. Run:  python main.py --install-logs")
         print("Then restart Hearthstone and try again.\n")
 
-    if not config.use_api:
+    if config.use_claude == "off":
         from hs_assistant.config import STATE_DIR
 
         print("COACH MODE — no API calls will be made.")
@@ -256,5 +333,35 @@ def main() -> int:
     return 0
 
 
+def _launch() -> int:
+    if sys.stderr is None:  # pythonw: no console, so keep output in a file
+        from hs_assistant.config import STATE_DIR
+
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        sys.stdout = sys.stderr = (STATE_DIR / "console.log").open(
+            "w", encoding="utf-8", buffering=1
+        )
+        try:
+            return main()
+        except Exception as exc:
+            traceback.print_exc()
+            _error_box(f"{type(exc).__name__}: {exc}\n\nDetails: {STATE_DIR / 'console.log'}")
+            return 1
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")  # odd console code pages
+    return main()
+
+
+def _error_box(text: str) -> None:
+    import tkinter
+    from tkinter import messagebox
+
+    root = tkinter.Tk()
+    root.withdraw()
+    messagebox.showerror("HS Assistant could not start", text)
+    root.destroy()
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_launch())

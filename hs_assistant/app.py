@@ -1,84 +1,166 @@
 """Orchestrator: owns the log feeds, the state machine, and the overlay.
 
 `tick()` is called from the tkinter event loop and must never block. Claude
-calls run on a worker thread and post their results back through a queue.
+calls and screen capture run on worker threads; a backlog in the log is worked
+off in slices of a few milliseconds.
 """
 
 from __future__ import annotations
 
+import inspect
+import json
+import logging
+import logging.handlers
 import queue
 import threading
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from . import cards, logconfig, plan as plan_mod, snapshot
 from .cards import clean_card_text
-from .advisor import Advice, Advisor
+from .advisor import Advice, Advisor, Job
 from .capture import ScreenCapture, find_hearthstone_window
-from .config import Config
+from .config import Config, STATE_DIR
 from .decks import DeckWatcher, TrackedDeck
 from .gamestate import GameState
 from .ingame import InGameOverlay
-from .logreader import LogTailer, newest_session_dir
+from .logreader import LogTailer
 from .matchup import ArchetypeMatcher, Matchup
 from .overlay import Overlay
 from .powerlog import PowerLogParser
 
-TICK_MS = 300
+try:
+    from . import planner
+except ImportError:  # the offline planner is optional
+    planner = None
+try:
+    from . import meta, predict
+except ImportError:  # fall back to the local archetype matcher
+    meta = predict = None
+
+log = logging.getLogger("hs_assistant")
+APP_LOG_PATH = STATE_DIR / "app.log"
+
+FAST_MS = 100        # in a game
+IDLE_MS = 500        # menus, between games
+CATCH_UP_MS = 5      # backlog left: yield to the UI, then carry on
+SLICE_SECONDS = 0.008
+CHUNK_BYTES = 32 * 1024
+FLUSH_AFTER = 0.3    # log quiet this long: emit the entity still being collected
+SETTLE_AFTER = 0.8   # board unchanged this long before auto mode asks
 
 
 @dataclass
 class _Request:
-    question: str
-    frame: Path | None
+    ident: int
+    game: int
+    turn: int
+    mulligan: bool
+    local: bool
+    board: tuple | None
+    cancel: threading.Event
 
 
 class Assistant:
-    def __init__(self, config: Config):
+    def __init__(
+        self,
+        config: Config,
+        *,
+        overlay=None,
+        card_db=None,
+        advisor=None,
+        capture=None,
+        meta_store=None,
+        predictor=None,
+        clock=time.monotonic,
+    ):
         self.config = config
-        self.card_db = cards.load()
+        self.clock = clock
+        self.card_db = card_db or cards.load()
+        _setup_logging()
 
         self.state = GameState(self.card_db)
         self.parser = PowerLogParser()
         self.deck_watcher = DeckWatcher(self.card_db)
         self.matcher = ArchetypeMatcher()
-        self.advisor = Advisor(config)
-        self.capture = ScreenCapture(config.capture_interval, config.capture_keep_frames)
+        if meta_store is None and meta is not None:
+            meta_store = meta.MetaStore()
+        self.meta_store = meta_store
+        if predictor is None and predict is not None and meta_store is not None:
+            predictor = predict.Predictor(self.card_db, meta_store)
+        self.predictor = predictor
+        self._meta_wanted: set[tuple[str, str]] = set()
+        self._planned_meta = None
+        self._want_meta("standard")
+        self.advisor = advisor or Advisor(config)
+        self.capture = capture or ScreenCapture(config.capture_interval, config.capture_keep_frames)
 
-        self.power_log = LogTailer(config.logs_dir, "Power.log")
-        self.decks_log = LogTailer(config.logs_dir, "Decks.log", from_start=True)
+        self.power_log = LogTailer(config.logs_dir, "Power.log", clock=clock)
+        self.decks_log = LogTailer(config.logs_dir, "Decks.log", from_start=True, clock=clock)
 
         self.matchup = Matchup()
-        self.auto_advise = config.auto_advise
-        self._results: queue.Queue[Advice] = queue.Queue()
-        self._pending = False
-        self._advised_turn = -1
-        self._session_started = False
-        self._snapshot_signature: tuple | None = None
+        self._started_wall = time.time()
+        self._game_started_wall = 0.0
+
+        # log feed
+        self._lines: deque[str] = deque()
+        self._last_line_at = 0.0
+        self._applied = 0            # events applied, if state has no version
+        self._games = 0              # CREATE_GAME seen
+        self._seen_game = 0
+        self._ended_game = 0
+        self._rendered: tuple | None = None
+        self.catching_up = False
+
+        # panels, only redrawn when their content changes
+        self._shown: dict[str, object] = {}
+
+        # plan and advice
+        self._plan: plan_mod.Plan | None = None
         self._plan_stamp: int | None = None
-        self._last_dock = 0.0
+        self._turn_key: tuple | None = None
+        self._board: tuple | None = None
+        self._board_changed_at = 0.0
+        self._results: queue.Queue[tuple[int, Advice]] = queue.Queue()
+        self._request: _Request | None = None
+        self._request_count = 0
+        self._advised_turn = -1
+        self._snapshot_signature: tuple | None = None
+
+        self._last_dock = float("-inf")
         self._docked_geometry = ""
+        self._next_stall_check = 0.0
+        self._next_marks = 0.0
+        self._marks_shown = False
         self._calib_turn = -1
         self._calib_mulligan = False
         self._mulligan_seen_at: float | None = None
         self._log_stall_warned = False
+        self._logged_errors: dict[str, float] = {}
 
-        self.overlay = Overlay(
-            geometry=config.overlay_geometry,
-            opacity=config.overlay_opacity,
-            on_ask=self.request_advice,
-            on_toggle_auto=self._set_auto,
-        )
-        self.overlay.auto_var.set(self.auto_advise)
+        self.ingame = None
+        if overlay is None:
+            kwargs = {}
+            if "on_close" in inspect.signature(Overlay.__init__).parameters:
+                kwargs["on_close"] = self._cancel_request
+            overlay = Overlay(
+                geometry=config.overlay_geometry,
+                opacity=config.overlay_opacity,
+                on_ask=self.request_advice,
+                on_toggle_auto=self._set_auto,
+                **kwargs,
+            )
+            # Marks drawn on the cards themselves. Only the mulligan is mapped
+            # so far; the in-game hand fans along an arc and is not calibrated.
+            try:
+                self.ingame = InGameOverlay(overlay.root)
+            except Exception:
+                self.ingame = None  # never let a cosmetic overlay break the tracker
+        self.overlay = overlay
+        self.overlay.auto_var.set(config.use_claude == "auto")
         self.overlay.describe_card = self._describe_card
-
-        # Marks drawn on the cards themselves. Only the mulligan is mapped so
-        # far; the in-game hand fans along an arc and is not calibrated yet.
-        try:
-            self.ingame = InGameOverlay(self.overlay.root)
-        except Exception:
-            self.ingame = None  # never let a cosmetic overlay break the tracker
 
     def _describe_card(self, card_id: str) -> str:
         """Tooltip body for a hovered row: name, stats, then rules text."""
@@ -107,20 +189,28 @@ class Assistant:
             "load automatically.",
             "dim",
         )
-        self.overlay.after(TICK_MS, self._tick)
+        self.overlay.after(FAST_MS, self._tick)
         self.overlay.run()
         self.shutdown()
 
     def shutdown(self) -> None:
+        self._cancel_request()
         if self.ingame is not None:
-            self.ingame.hide()
+            try:
+                self.ingame.hide()
+            except Exception:
+                pass  # the Tk root is usually gone by now
         self.power_log.close()
         self.decks_log.close()
         self.capture.close()
 
     def _check_prerequisites(self) -> None:
-        if not self.config.use_api:
+        if self.config.use_claude == "off":
             self.overlay.set_matchup("COACH MODE — writing state/current.txt")
+        if self.config.load_error:
+            self.overlay.set_status("config.json is broken — using defaults", "warn")
+            log.warning(self.config.load_error)
+            return
         if not self.config.hearthstone_dir:
             self.overlay.set_status("Hearthstone install not found — set it in config.json", "bad")
             return
@@ -133,26 +223,57 @@ class Assistant:
         self.overlay.set_status("Watching logs", "good")
 
     def _set_auto(self, enabled: bool) -> None:
-        self.auto_advise = enabled
+        if self.config.use_claude == "off":
+            self.overlay.auto_var.set(False)
+            self.overlay.set_status("Claude is off (use_claude in config.json)", "warn")
+            return
+        self.config.use_claude = "auto" if enabled else "ask"
 
     # -- main loop ---------------------------------------------------------
 
     def _tick(self) -> None:
         try:
-            self._pump_decks()
-            self._pump_power()
-            self._check_log_stalled()
-            self._pump_capture()
-            self._maybe_calibration_shot()
-            self._pump_dock()
-            self._pump_plan()
-            self._pump_mulligan_marks()
-            self._pump_results()
-            self._maybe_auto_advise()
-        except Exception as exc:  # keep the overlay alive through any hiccup
-            self.overlay.set_status(f"Tick error: {exc}", "bad")
+            self.tick()
         finally:
-            self.overlay.after(TICK_MS, self._tick)
+            self.overlay.after(self.next_delay(), self._tick)
+
+    def next_delay(self) -> int:
+        if self.catching_up:
+            return CATCH_UP_MS
+        if self.state.in_game and not self.state.game_over:
+            return FAST_MS
+        return IDLE_MS
+
+    def tick(self) -> None:
+        """One pass. Every step is isolated so a failure skips only itself."""
+        self._step("decks", self._pump_decks)
+        self._step("log", self._pump_power)
+        if self.catching_up:
+            return  # no panels, plan or advice from a half-read game
+        self._step("refresh", self._pump_refresh)
+        self._step("plan file", self._pump_plan_file)
+        self._step("advice", self._pump_results)
+        self._step("auto advice", self._maybe_auto_advise)
+        self._step("mulligan marks", self._pump_mulligan_marks)
+        self._step("capture", self._pump_capture)
+        self._step("calibration", self._maybe_calibration_shot)
+        self._step("docking", self._pump_dock)
+        self._step("log stall", self._check_log_stalled)
+
+    def _step(self, name: str, action) -> None:
+        try:
+            action()
+        except Exception as exc:  # keep the overlay alive through any hiccup
+            now = self.clock()
+            signature = f"{name}: {type(exc).__name__}: {exc}"
+            if now - self._logged_errors.get(signature, float("-inf")) < 60:
+                return  # the same failure every 100 ms would flood the log
+            self._logged_errors[signature] = now
+            log.error("tick step %r failed", name, exc_info=True)
+            try:
+                self.overlay.set_status(f"Error in {name} — see state/app.log", "bad")
+            except Exception:
+                log.error("could not show the error", exc_info=True)
 
     def _pump_decks(self) -> None:
         lines = self.decks_log.read_available()
@@ -164,26 +285,115 @@ class Assistant:
             self.overlay.set_status(f"Loaded deck: {deck.name}", "good")
 
     def _pump_power(self) -> None:
-        lines = self.power_log.read_available()
-        if not lines:
-            return
+        """Apply log lines for at most a few milliseconds."""
+        deadline = time.perf_counter() + SLICE_SECONDS
+        read_any = False
+        while True:
+            if not self._lines:
+                generation = self.power_log.generation
+                lines = self.power_log.read_available(CHUNK_BYTES)
+                if self.power_log.generation != generation:
+                    self.parser = PowerLogParser()  # drop the old file's half entity
+                if not lines:
+                    break
+                self._lines.extend(lines)
+            read_any = True
+            for _ in range(min(100, len(self._lines))):
+                self._apply(self.parser.feed, self._lines.popleft())
+            if time.perf_counter() >= deadline:
+                break
 
-        was_in_game = self.state.in_game
-        for line in lines:
-            for event in self.parser.feed(line):
+        self.catching_up = bool(self._lines) or self.power_log.backlog > 0
+        if read_any:
+            self._last_line_at = self.clock()
+        elif self.clock() - self._last_line_at >= FLUSH_AFTER:
+            # Flushing mid-write would lose the entity's remaining tag lines,
+            # so only do it once the log has gone quiet.
+            self._apply(lambda _: self.parser.flush(), "")
+
+    def _apply(self, produce, line: str) -> None:
+        try:
+            for event in produce(line):
+                if event.kind == "create_game":
+                    self._games += 1
                 self.state.apply(event)
-        for event in self.parser.flush():
-            self.state.apply(event)
+                self._applied += 1
+        except Exception:
+            log.error("could not apply a log line", exc_info=True)
 
-        if self.state.in_game and not was_in_game:
-            self._on_game_start()
+    # -- refresh (only when the game state changed) ------------------------
 
-        self._refresh_matchup()
-        self._refresh_deck_panel()
-        self._maybe_snapshot()
+    def _pump_refresh(self) -> None:
+        version = getattr(self.state, "version", None)
+        stamp = (
+            self._applied if version is None else version,
+            self._games,
+            id(self.deck_watcher.deck),
+            self._meta_version(),  # downloaded meta data became available
+        )
+        if stamp == self._rendered:
+            return
+        self._rendered = stamp
 
-        if self.state.game_over and self._session_started:
-            self._on_game_end()
+        if self._games != self._seen_game:
+            self._seen_game = self._games
+            self._step("game start", self._on_game_start)
+        self._step("meta", self._refresh_meta)
+        self._step("vitals", self._refresh_vitals)
+        self._step("matchup", self._refresh_matchup)
+        self._step("deck panel", self._refresh_deck_panel)
+        self._step("local plan", self._refresh_plan)
+        self._step("snapshot", self._maybe_snapshot)
+        if self.state.game_over and self._ended_game != self._seen_game:
+            self._ended_game = self._seen_game
+            self._step("game end", self._on_game_end)
+
+    def _live(self) -> bool:
+        return (
+            self.state.in_game
+            and not self.state.game_over
+            and self.state.local_player_id is not None
+        )
+
+    def _set_if_changed(self, key: str, value, show) -> bool:
+        if key in self._shown and self._shown[key] == value:
+            return False
+        show()
+        self._shown[key] = value
+        return True
+
+    def _meta_version(self) -> int:
+        return getattr(self.meta_store, "version", 0)
+
+    def _want_meta(self, kind: str, hero_class: str = "") -> None:
+        """Ask the store once per game for data; it downloads in the background."""
+        if self.meta_store is None or (kind, hero_class) in self._meta_wanted:
+            return
+        self._meta_wanted.add((kind, hero_class))
+        if hero_class:
+            self.meta_store.ensure(kind, hero_class)
+        else:
+            self.meta_store.ensure(kind)
+
+    def _refresh_meta(self) -> None:
+        kind = getattr(self.state, "game_kind", "")
+        if kind not in ("standard", "wild", "arena") or not self.state.in_game:
+            return
+        self._want_meta(kind)
+        if kind != "arena":
+            return
+        for player in (self.state.local_player_id, self.state.opponent_player_id):
+            hero_class = self.state.hero_class(player) if player is not None else ""
+            if hero_class:
+                self._want_meta("arena", hero_class)
+
+    def _refresh_vitals(self) -> None:
+        show = getattr(self.overlay, "set_vitals", None)
+        if show is None:
+            return
+        read = getattr(self.state, "vitals", None)
+        vitals = read() if read is not None and self._live() else None
+        self._set_if_changed("vitals", vitals, lambda: show(vitals))
 
     def _maybe_snapshot(self) -> None:
         """Keep state/current.txt in step with the game.
@@ -196,240 +406,47 @@ class Assistant:
         current = snapshot.signature(self.state)
         if current == self._snapshot_signature:
             return
-        self._snapshot_signature = current
         snapshot.write(self.state, self.deck_watcher.deck, self.matchup)
-
-    def _check_log_stalled(self) -> None:
-        """Warn when Hearthstone has stopped writing Power.log.
-
-        The game caps total log size and then goes quiet -- no rotation, no
-        restart, no error. Without this check the overlay just silently freezes
-        on a stale position, which is worse than showing nothing.
-        """
-        session = newest_session_dir(self.config.logs_dir)
-        if session is None:
-            return
-        power = session / "Power.log"
-        try:
-            age = time.time() - power.stat().st_mtime
-            size_mb = power.stat().st_size / 1_000_000
-        except OSError:
-            return
-
-        stalled = age > 90 and self.state.in_game and not self.state.game_over
-        if stalled and not self._log_stall_warned:
-            self._log_stall_warned = True
-            self.overlay.set_status(
-                f"Power.log stopped {int(age)}s ago ({size_mb:.1f} MB) — restart Hearthstone",
-                "bad",
-            )
-        elif not stalled:
-            self._log_stall_warned = False
-
-    def _pump_capture(self) -> None:
-        if self.config.capture_enabled and self.state.in_game and not self.state.game_over:
-            self.capture.tick()
-
-    def _maybe_calibration_shot(self) -> None:
-        """Grab one clean frame the moment each of your turns begins.
-
-        Taken before you touch anything, so cards are at rest -- which is what
-        the coordinate mapping for in-game arrows has to be measured from. The
-        hand size is in the filename because card spacing depends on it.
-        """
-        if not (self.config.capture_calibration and self.state.in_game):
-            return
-
-        # The mulligan is the simplest layout to map -- 3 or 4 cards, evenly
-        # spaced and centred -- so it gets its own frame.
-        #
-        # The log enters the mulligan step while the client is still on the
-        # "Finding Opponent" screen, so capturing immediately catches the queue
-        # animation instead of the cards. Wait for the deal to finish.
-        if self.state.in_mulligan:
-            if self._calib_mulligan:
-                return
-            if self._mulligan_seen_at is None:
-                self._mulligan_seen_at = time.monotonic()
-                return
-            if time.monotonic() - self._mulligan_seen_at < 4.0:
-                return
-            self._calib_mulligan = True
-            offered = len(self.state.mulligan_hand())
-            self.capture.capture_calibration(f"mulligan_cards{offered}")
-            return
-        self._mulligan_seen_at = None
-
-        if not self.state.is_local_turn() or self.state.turn == self._calib_turn:
-            return
-        self._calib_turn = self.state.turn
-
-        hand = self.state.hand_size(self.state.local_player_id)
-        board = len(self.state.board(self.state.local_player_id))
-        path = self.capture.capture_calibration(
-            f"t{self.state.turn:02d}_hand{hand}_board{board}"
-        )
-        if path is not None:
-            self.overlay.set_status(f"Calibration frame: {path.name}", "accent")
-
-    def _pump_dock(self) -> None:
-        """Keep the overlay glued to the Hearthstone window.
-
-        Docking beside the game rather than on top of it means nothing is ever
-        occluded -- the failure mode of a true in-game overlay is covering the
-        card you were told to click.
-        """
-        if self.config.overlay_dock not in ("left", "right"):
-            return
-        now = time.monotonic()
-        if now - self._last_dock < 1.5:
-            return
-        self._last_dock = now
-
-        region = find_hearthstone_window()
-        if region is None:
-            return
-
-        width = self.overlay.root.winfo_width() or 460
-        screen_w = self.overlay.root.winfo_screenwidth()
-
-        if self.config.overlay_dock == "left":
-            x = region["left"] - width
-            if x < 0:  # no room on the left, fall back to the right edge
-                x = min(region["left"] + region["width"], screen_w - width)
-        else:
-            x = region["left"] + region["width"]
-            if x + width > screen_w:
-                x = max(0, region["left"] - width)
-
-        y = max(0, region["top"])
-        height = max(400, region["height"])
-        geometry = f"{width}x{height}+{x}+{y}"
-        if geometry != self._docked_geometry:
-            self._docked_geometry = geometry
-            self.overlay.root.geometry(geometry)
-
-    def _pump_mulligan_marks(self) -> None:
-        """Draw keep/toss rings on the cards themselves during the mulligan.
-
-        Verdicts come from the plan's keep/toss steps, matched to the offered
-        cards by name. A card with no verdict gets no ring rather than a
-        guessed one -- a confident mark on the wrong card is worse than none.
-        """
-        if self.ingame is None:
-            return
-
-        if not self.state.in_mulligan:
-            self.ingame.hide()
-            return
-
-        plan = plan_mod.load()
-        if plan is None:
-            return
-
-        verdicts_by_name = {
-            step.card: (step.action == "keep")
-            for step in plan.steps
-            if step.action in plan_mod.MULLIGAN_ACTIONS
-        }
-        if not verdicts_by_name:
-            return
-
-        offered = [c.name if c else "" for c in self.state.mulligan_hand()]
-        marks = [verdicts_by_name.get(name) for name in offered]
-        if any(m is None for m in marks):
-            return  # plan doesn't cover this hand -- probably stale
-
-        self.ingame.show_mulligan([bool(m) for m in marks])
-
-    def _pump_plan(self) -> None:
-        """Re-render the step list when state/plan.json changes on disk.
-
-        Watching the file rather than only accepting plans in-process means
-        coach mode works: anything that writes the file drives the UI.
-        """
-        try:
-            stamp = plan_mod.PLAN_PATH.stat().st_mtime_ns
-        except OSError:
-            return
-        if stamp == self._plan_stamp:
-            return
-        self._plan_stamp = stamp
-
-        loaded = plan_mod.load()
-        if loaded is not None:
-            # Tag freshness so the panel can show a draft as a draft.
-            loaded._status = loaded.status_for(self.state.turn, self.state.is_local_turn())
-            self.overlay.set_plan(loaded, self.card_db.by_name)
-            self.overlay.tiles.prefetch(
-                [c.card_id for c in (self.card_db.by_name(s.card) for s in loaded.steps) if c]
-            )
-
-    def _pump_results(self) -> None:
-        while True:
-            try:
-                advice = self._results.get_nowait()
-            except queue.Empty:
-                return
-
-            self._pending = False
-            if not advice.ok:
-                self.overlay.set_advice(advice.error, "bad")
-                self.overlay.set_status("Claude request failed", "bad")
-                continue
-
-            self.overlay.set_advice(advice.text)
-            self.overlay.set_status(f"Advice for turn {advice.turn} ({advice.latency:.1f}s)", "good")
-            cached = f", {advice.cached_tokens} cached" if advice.cached_tokens else ""
-            self.overlay.set_usage(f"{advice.input_tokens} in{cached} / {advice.output_tokens} out")
-
-    def _maybe_auto_advise(self) -> None:
-        if not (self.auto_advise and self.state.in_game and not self.state.game_over):
-            return
-        if self._pending or self.state.local_player_id is None:
-            return
-        if not self.state.is_local_turn() or self.state.turn <= self._advised_turn:
-            return
-        if self.advisor.rate_limited():
-            return
-        self._advised_turn = self.state.turn
-        self.request_advice("")
-
-    # -- game events -------------------------------------------------------
-
-    def _on_game_start(self) -> None:
-        self._session_started = True
-        self._calib_mulligan = False
-        self._mulligan_seen_at: float | None = None
-        self._advised_turn = -1
-        self.matchup = Matchup()
-        self.matcher.reload()
-        if self.config.capture_enabled:
-            self.capture.start_session("game")
-        self.overlay.set_status("Game started", "good")
-        self.overlay.set_advice("Game started. Waiting for the board to develop.", "dim")
-
-    def _on_game_end(self) -> None:
-        self._session_started = False
-        result = self.state.result or "ended"
-        level = {"WON": "good", "LOST": "bad"}.get(result, "dim")
-        self.overlay.set_status(f"Game {result.lower()}", level)
+        self._snapshot_signature = current
 
     def _refresh_matchup(self) -> None:
         opponent = self.state.opponent_player_id
         if opponent is None:
             return
-        self.matchup = self.matcher.identify(
-            self.state.hero_class(opponent),
-            self.state.opponent_revealed_cards(),
-        )
+        if self.predictor is not None:
+            self.matchup = self.predictor.update(self.state, my_deck=self.deck_watcher.deck)
+        else:
+            self.matchup = self.matcher.identify(
+                self.state.hero_class(opponent),
+                self.state.opponent_revealed_cards(),
+            )
         their_health, their_armor = self.state.hero_health(opponent)
         armor = f" +{their_armor}" if their_armor else ""
         label = self.matchup.describe()
         if self.state.in_game:
             label = f"vs {label}  —  {their_health}{armor} hp"
-        self.overlay.set_matchup(label)
-        self._refresh_opponent_panel()
+        self._set_if_changed("matchup", label, lambda: self.overlay.set_matchup(label))
+        if self.predictor is None or predict is None:
+            self._refresh_opponent_panel()
+        else:
+            self._refresh_prediction()
+
+    def _refresh_prediction(self) -> None:
+        rows, header = predict.opponent_rows(self.state, self.matchup, self.card_db)
+        self._set_if_changed(
+            "opponent", (rows, header), lambda: self.overlay.set_opponent_cards(rows, header)
+        )
+        show_hand = getattr(self.overlay, "set_opponent_hand", None)
+        if show_hand is not None:
+            slots = predict.hand_slots(self.state)
+            self._set_if_changed("opponent hand", slots, lambda: show_hand(slots))
+        show_guesses = getattr(self.overlay, "set_prediction", None)
+        if show_guesses is not None:
+            guesses = list(getattr(self.matchup, "guesses", []))
+            note = getattr(self.matchup, "note", "")
+            self._set_if_changed(
+                "prediction", (guesses, note), lambda: show_guesses(guesses, note)
+            )
 
     def _refresh_opponent_panel(self) -> None:
         """Show what they're still holding, then what they've already spent.
@@ -463,7 +480,9 @@ class Assistant:
                     rows.append((card.card_id, card.short(), 1, "played"))
 
         header = self.matchup.describe() if self.matchup.archetype else ""
-        self.overlay.set_opponent_cards(rows, header)
+        self._set_if_changed(
+            "opponent", (rows, header), lambda: self.overlay.set_opponent_cards(rows, header)
+        )
 
     def _refresh_deck_panel(self) -> None:
         deck = self.deck_watcher.deck
@@ -476,28 +495,207 @@ class Assistant:
         rows = deck.remaining(drawn or [])
         total = sum(count for _, count in rows)
         header = f"{deck.name}  —  {total} left"
-        self.overlay.set_deck(
-            [(card.card_id, card.short(), count, "normal") for card, count in rows], header
-        )
+        shown = [(card.card_id, card.short(), count, "normal") for card, count in rows]
+        self._set_if_changed("deck", (shown, header), lambda: self.overlay.set_deck(shown, header))
         # Warm the art cache for the whole list, not just the visible rows.
-        self.overlay.tiles.prefetch(list(deck.counts))
+        self._set_if_changed(
+            "deck art", id(deck), lambda: self.overlay.tiles.prefetch(list(deck.counts))
+        )
+
+    # -- game events -------------------------------------------------------
+
+    def _on_game_start(self) -> None:
+        self._game_started_wall = time.time()
+        self._cancel_request()
+        self._calib_turn = -1
+        self._calib_mulligan = False
+        self._mulligan_seen_at = None
+        self._advised_turn = -1
+        self._turn_key = None
+        self._board = None
+        self._snapshot_signature = None
+        self._meta_wanted = set()  # the store itself limits downloads per day
+        self.matchup = Matchup()
+        self.matcher.reload()
+        self._show_plan(None)
+        if self.config.capture_enabled and not self.state.game_over:
+            self.capture.start_session("game")
+        self.overlay.set_status("Game started", "good")
+        self.overlay.set_advice("Game started. Waiting for the board to develop.", "dim")
+
+    def _on_game_end(self) -> None:
+        self._cancel_request()
+        self._show_plan(None)
+        result = self.state.result or "ended"
+        level = {"WON": "good", "LOST": "bad"}.get(result, "dim")
+        self.overlay.set_status(f"Game {result.lower()}", level)
+
+    # -- plan --------------------------------------------------------------
+
+    def _board_key(self) -> tuple:
+        """Changes whenever the player (or the game) alters the position."""
+        state = self.state
+        me, them = state.local_player_id, state.opponent_player_id
+        vitals = getattr(state, "vitals", None)
+        return (
+            state.turn,
+            state.in_mulligan,
+            state.is_local_turn(),
+            state.mana(me),
+            state.hero_health(me),
+            state.hero_health(them),
+            state.hero_power(me)[2],
+            tuple(c.card_id if c else "" for c in state.hand(me)),
+            tuple(m.describe() for m in state.board(me)),
+            tuple(m.describe() for m in state.board(them)),
+            vitals().get("weapon", "") if vitals is not None else "",
+        )
+
+    def _refresh_plan(self) -> None:
+        """Turn bookkeeping, then the instant local plan on your move."""
+        if not self._live():
+            return
+        state = self.state
+        local, mulligan = state.is_local_turn(), state.in_mulligan
+
+        request = self._request
+        if request is not None and self._moved_on(request):
+            self._cancel_request()
+            self.overlay.set_status("Turn moved on — Claude request dropped", "dim")
+
+        turn_key = (state.turn, local, mulligan)
+        if turn_key != self._turn_key:
+            self._turn_key = turn_key
+            if self._plan is not None:
+                only_mulligan = self._plan.steps and all(
+                    s.action in plan_mod.MULLIGAN_ACTIONS for s in self._plan.steps
+                )
+                # Status (fresh / draft / stale) depends on the turn.
+                self._show_plan(None if only_mulligan and not mulligan else self._plan)
+
+        board = self._board_key()
+        moved = board != self._board
+        if moved:
+            self._board = board
+            self._board_changed_at = self.clock()
+        # New meta data may improve our own plan, but never replaces Claude's.
+        better_data = self._meta_version() != self._planned_meta and (
+            self._plan is None or self._plan.source == "local"
+        )
+        if not (moved or better_data) or planner is None or not (local or mulligan):
+            return
+        self._planned_meta = self._meta_version()
+        quick = planner.quick_plan(
+            state, matchup=self.matchup, my_deck=self.deck_watcher.deck, store=self.meta_store
+        )
+        if quick is None:
+            # Nothing to offer: still never leave advice for an older board up.
+            if self._plan is not None and not self._plan.provisional:
+                self._show_plan(None)
+            return
+        quick.for_turn = state.turn
+        quick.source = "local"
+        quick.provisional = False
+        self._show_plan(quick)
+
+    def _show_plan(self, plan: plan_mod.Plan | None) -> None:
+        if plan is None and self._plan is None:
+            return
+        self._plan = plan
+        if plan is not None:
+            # Tag freshness so the panel can show a draft as a draft.
+            plan._status = plan.status_for(self.state.turn, self.state.is_local_turn())
+        self.overlay.set_plan(plan, self.card_db.by_name)
+        if plan is not None:
+            found = (self.card_db.by_name(s.card) for s in plan.steps)
+            self.overlay.tiles.prefetch([c.card_id for c in found if c])
+        self._next_marks = 0.0
+
+    def _pump_plan_file(self) -> None:
+        """Show state/plan.json when something else writes it (coach mode).
+
+        A file left over from an earlier run, game or turn is ignored.
+        """
+        try:
+            stat = plan_mod.PLAN_PATH.stat()
+        except OSError:
+            return
+        if stat.st_mtime_ns == self._plan_stamp:
+            return
+        self._plan_stamp = stat.st_mtime_ns
+
+        newest_allowed = max(self._started_wall, self._game_started_wall) - 2.0
+        if stat.st_mtime < newest_allowed or not (self.state.in_game and not self.state.game_over):
+            return
+        loaded = plan_mod.load()
+        if loaded is None:
+            self._plan_stamp = None  # half written by the other side: retry
+            return
+        turn = self.state.turn
+        next_turn_draft = loaded.provisional and loaded.for_turn == turn + 1
+        if loaded.for_turn and loaded.for_turn != turn and not next_turn_draft:
+            return
+        self._show_plan(loaded)
+
+    def _pump_mulligan_marks(self) -> None:
+        """Draw keep/toss rings on the cards themselves during the mulligan.
+
+        Verdicts come from the plan's keep/toss steps, matched to the offered
+        cards by name. A card with no verdict gets no ring rather than a
+        guessed one -- a confident mark on the wrong card is worse than none.
+        """
+        if self.ingame is None:
+            return
+
+        if not self.state.in_mulligan or self.state.game_over:
+            if self._marks_shown:
+                self.ingame.hide()
+                self._marks_shown = False
+            return
+
+        if self._plan is None or self.clock() < self._next_marks:
+            return
+        self._next_marks = self.clock() + 1.0  # follows the window if it moves
+
+        verdicts_by_name = {
+            step.card: (step.action == "keep")
+            for step in self._plan.steps
+            if step.action in plan_mod.MULLIGAN_ACTIONS
+        }
+        offered = [c.name if c else "" for c in self.state.mulligan_hand()]
+        marks = [verdicts_by_name.get(name) for name in offered]
+        if not marks or any(m is None for m in marks):
+            return  # plan doesn't cover this hand -- probably stale
+
+        self.ingame.show_mulligan([bool(m) for m in marks])
+        self._marks_shown = True
 
     # -- advice ------------------------------------------------------------
 
     def request_advice(self, question: str) -> None:
-        if self._pending:
+        if self._request is not None:
             self.overlay.set_status("Already waiting on Claude", "warn")
             return
         if not self.state.in_game or self.state.local_player_id is None:
             self.overlay.set_status("No game state yet", "warn")
             return
+        if self.state.game_over:
+            self.overlay.set_status("The game is over", "warn")
+            return
+        if self.catching_up:
+            self.overlay.set_status("Still reading the log — ask again in a second", "warn")
+            return
 
-        if not self.config.use_api:
+        route = None if self.config.use_claude == "off" else self.advisor.route()
+        if route is None:
             path = snapshot.write(self.state, self.deck_watcher.deck, self.matchup)
             self._snapshot_signature = snapshot.signature(self.state)
+            if self.config.use_claude == "off":
+                why = "COACH MODE — Claude is off."
+            else:
+                why = "No way to reach Claude. Run: python main.py --check"
             self.overlay.set_advice(
-                f"COACH MODE — no API call made.\n\n"
-                f"Turn {self.state.turn} state written to:\n{path}\n\n"
+                f"{why}\n\nTurn {self.state.turn} state written to:\n{path}\n\n"
                 "Ask Claude Code to read that file and call the play.",
                 "dim",
             )
@@ -505,23 +703,260 @@ class Assistant:
             return
 
         frame = None
-        if self.config.vision_fallback:
+        if self.config.vision_fallback and route == "api":
             frame = self.capture.capture_now("advice")
 
-        self._pending = True
-        self.overlay.set_status("Asking Claude...", "accent")
-        threading.Thread(
-            target=self._worker,
-            args=(_Request(question=question, frame=frame),),
-            daemon=True,
-        ).start()
-
-    def _worker(self, request: _Request) -> None:
-        advice = self.advisor.ask(
+        job = self.advisor.prepare(
             self.state,
             self.deck_watcher.deck,
             self.matchup,
-            question=request.question,
-            frame_path=request.frame,
+            question=question,
+            frame_path=frame,
+            route=route,
         )
-        self._results.put(advice)
+        self._request_count += 1
+        self._request = _Request(
+            ident=self._request_count,
+            game=self._games,
+            turn=self.state.turn,
+            mulligan=self.state.in_mulligan,
+            local=self.state.is_local_turn(),
+            board=self._board_key(),
+            cancel=threading.Event(),
+        )
+        self.overlay.set_status("Asking Claude...", "accent")
+        self._set_thinking(True)
+        threading.Thread(
+            target=self._worker, args=(self._request, job), name="claude", daemon=True
+        ).start()
+
+    def _worker(self, request: _Request, job: Job) -> None:
+        try:
+            if job.frame_path is not None:
+                self.capture.wait(job.frame_path)
+            advice = self.advisor.send(job, request.cancel)
+        except Exception as exc:  # send() should not raise; never leave it pending
+            log.error("Claude worker failed", exc_info=True)
+            advice = Advice(text="", turn=job.turn, latency=0, error=f"Claude request failed: {exc}")
+        self._results.put((request.ident, advice))
+
+    def _moved_on(self, request: _Request) -> bool:
+        state = self.state
+        return (
+            request.game != self._games
+            or state.game_over
+            or not state.in_game
+            or request.turn != state.turn
+            or request.mulligan != state.in_mulligan
+            or request.local != state.is_local_turn()
+        )
+
+    def _cancel_request(self) -> None:
+        if self._request is None:
+            return
+        self._request.cancel.set()
+        self._request = None
+        self._set_thinking(False)
+
+    def _set_thinking(self, on: bool) -> None:
+        show = getattr(self.overlay, "set_thinking", None)
+        if show is None:
+            return
+        try:
+            show(on, "Claude is thinking…" if on else "")
+        except Exception:
+            log.warning("set_thinking failed", exc_info=True)  # window closing
+
+    def _pump_results(self) -> None:
+        while True:
+            try:
+                ident, advice = self._results.get_nowait()
+            except queue.Empty:
+                return
+
+            request = self._request
+            if request is None or request.ident != ident:
+                continue  # cancelled: the turn or the game moved on
+            self._request = None
+            self._set_thinking(False)
+            if self._moved_on(request):
+                self.overlay.set_status("Late Claude answer discarded", "dim")
+                continue
+            if not advice.ok:
+                self.overlay.set_advice(advice.error, "bad")
+                self.overlay.set_status("Claude request failed", "bad")
+                continue
+
+            cached = f", {advice.cached_tokens} cached" if advice.cached_tokens else ""
+            self.overlay.set_usage(f"{advice.input_tokens} in{cached} / {advice.output_tokens} out")
+            if request.board != self._board_key():
+                # You have played something since asking: this line is for an
+                # older board, so it must not sit in the plan panel.
+                self.overlay.set_advice(
+                    f"Claude answered for the board before your last move:\n{advice.text}", "dim"
+                )
+                self.overlay.set_status("Board changed — press Ask for a new line", "warn")
+                continue
+
+            self.overlay.set_advice(advice.text)
+            self.overlay.set_status(f"Advice for turn {advice.turn} ({advice.latency:.1f}s)", "good")
+            plan = advice.plan
+            if plan is not None:
+                # What the app knows beats what the model says.
+                plan.for_turn = request.turn
+                plan.provisional = not (request.local or request.mulligan)
+                plan.source = "claude"
+                self._show_plan(plan)
+                self._save_plan(plan)
+
+    def _save_plan(self, plan: plan_mod.Plan) -> None:
+        data = asdict(plan)
+        try:
+            snapshot.atomic_write(plan_mod.PLAN_PATH, json.dumps(data, indent=2))
+            self._plan_stamp = plan_mod.PLAN_PATH.stat().st_mtime_ns  # already shown
+        except OSError:
+            log.warning("could not write plan.json", exc_info=True)
+
+    def _maybe_auto_advise(self) -> None:
+        if self.config.use_claude != "auto" or not self._live():
+            return
+        if self._request is not None or not self.state.is_local_turn():
+            return
+        if self.state.turn <= self._advised_turn or self.state.in_mulligan:
+            return
+        # Let the draw and start-of-turn triggers land first.
+        if self.clock() - self._board_changed_at < SETTLE_AFTER or self.advisor.rate_limited():
+            return
+        self._advised_turn = self.state.turn
+        self.request_advice("")
+
+    # -- window, capture, health -------------------------------------------
+
+    def _check_log_stalled(self) -> None:
+        """Warn when Hearthstone has stopped writing Power.log.
+
+        The game caps total log size and then goes quiet -- no rotation, no
+        restart, no error. Without this check the overlay just silently freezes
+        on a stale position, which is worse than showing nothing.
+        """
+        now = self.clock()
+        if now < self._next_stall_check:
+            return
+        self._next_stall_check = now + 1.0
+        session = self.power_log.session_dir
+        if session is None or not self.state.in_game or self.state.game_over:
+            self._log_stall_warned = False
+            return
+        try:
+            stat = (session / "Power.log").stat()
+        except OSError:
+            return
+        age = time.time() - stat.st_mtime
+        if age <= 90:
+            self._log_stall_warned = False
+        elif not self._log_stall_warned:
+            self._log_stall_warned = True
+            self.overlay.set_status(
+                f"Power.log stopped {int(age)}s ago ({stat.st_size / 1_000_000:.1f} MB) "
+                "— restart Hearthstone (see --check)",
+                "bad",
+            )
+
+    def _pump_capture(self) -> None:
+        if self.config.capture_enabled and self.state.in_game and not self.state.game_over:
+            self.capture.tick()
+
+    def _maybe_calibration_shot(self) -> None:
+        """Grab one clean frame the moment each of your turns begins.
+
+        Taken before you touch anything, so cards are at rest -- which is what
+        the coordinate mapping for in-game arrows has to be measured from. The
+        hand size is in the filename because card spacing depends on it.
+        """
+        if not (self.config.capture_calibration and self._live()):
+            return
+
+        # The mulligan is the simplest layout to map -- 3 or 4 cards, evenly
+        # spaced and centred -- so it gets its own frame.
+        #
+        # The log enters the mulligan step while the client is still on the
+        # "Finding Opponent" screen, so capturing immediately catches the queue
+        # animation instead of the cards. Wait for the deal to finish.
+        if self.state.in_mulligan:
+            if self._calib_mulligan:
+                return
+            if self._mulligan_seen_at is None:
+                self._mulligan_seen_at = self.clock()
+                return
+            if self.clock() - self._mulligan_seen_at < 4.0:
+                return
+            self._calib_mulligan = True
+            offered = len(self.state.mulligan_hand())
+            self.capture.capture_calibration(f"mulligan_cards{offered}")
+            return
+        self._mulligan_seen_at = None
+
+        if not self.state.is_local_turn() or self.state.turn == self._calib_turn:
+            return
+        self._calib_turn = self.state.turn
+
+        hand = self.state.hand_size(self.state.local_player_id)
+        board = len(self.state.board(self.state.local_player_id))
+        path = self.capture.capture_calibration(
+            f"t{self.state.turn:02d}_hand{hand}_board{board}"
+        )
+        if path is not None:
+            self.overlay.set_status(f"Calibration frame: {path.name}", "accent")
+
+    def _pump_dock(self) -> None:
+        """Keep the overlay glued to the Hearthstone window.
+
+        Docking beside the game rather than on top of it means nothing is ever
+        occluded -- the failure mode of a true in-game overlay is covering the
+        card you were told to click.
+        """
+        if self.config.overlay_dock not in ("left", "right"):
+            return
+        now = self.clock()
+        if now - self._last_dock < 1.5:
+            return
+        self._last_dock = now
+
+        region = find_hearthstone_window()
+        if region is None:
+            return
+
+        width = self.overlay.root.winfo_width() or 460
+        screen_w = self.overlay.root.winfo_screenwidth()
+
+        if self.config.overlay_dock == "left":
+            x = region["left"] - width
+            if x < 0:  # no room on the left, fall back to the right edge
+                x = min(region["left"] + region["width"], screen_w - width)
+        else:
+            x = region["left"] + region["width"]
+            if x + width > screen_w:
+                x = max(0, region["left"] - width)
+
+        y = max(0, region["top"])
+        height = max(400, region["height"])
+        geometry = f"{width}x{height}+{x}+{y}"
+        if geometry != self._docked_geometry:
+            self._docked_geometry = geometry
+            self.overlay.root.geometry(geometry)
+
+
+def _setup_logging() -> None:
+    """Tracebacks go to state/app.log, one rotation."""
+    path = str(APP_LOG_PATH.resolve())
+    for handler in list(log.handlers):
+        if getattr(handler, "baseFilename", None) == path:
+            return
+        log.removeHandler(handler)
+        handler.close()
+    APP_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(
+        APP_LOG_PATH, maxBytes=256_000, backupCount=1, encoding="utf-8", delay=True
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    log.addHandler(handler)

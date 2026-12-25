@@ -8,6 +8,8 @@ wrong, state/current.txt shows precisely what the model was told.
 
 from __future__ import annotations
 
+import os
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -19,6 +21,31 @@ from .matchup import Matchup
 
 CURRENT_PATH = STATE_DIR / "current.txt"
 HISTORY_PATH = STATE_DIR / "session.log"
+MAX_HISTORY_BYTES = 1_000_000
+"""session.log is moved to session.log.1 past this; one old copy is kept."""
+
+
+def atomic_write(path: Path, text: str) -> None:
+    """Replace a file in one step, so a reader never sees half of it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    for _ in range(3):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # Windows: a reader has the target open
+            time.sleep(0.01)
+    path.write_text(text, encoding="utf-8")
+    tmp.unlink(missing_ok=True)
+
+
+def _rotate_history() -> None:
+    try:
+        if HISTORY_PATH.stat().st_size >= MAX_HISTORY_BYTES:
+            os.replace(HISTORY_PATH, HISTORY_PATH.with_name(HISTORY_PATH.name + ".1"))
+    except OSError:
+        pass  # missing, or open elsewhere: try again next write
 
 
 def signature(state: GameState) -> tuple:
@@ -61,9 +88,9 @@ def render(state: GameState, deck: TrackedDeck | None, matchup: Matchup) -> str:
 
 def write(state: GameState, deck: TrackedDeck | None, matchup: Matchup) -> Path:
     """Overwrite current.txt and append to session.log."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
     text = render(state, deck, matchup)
-    CURRENT_PATH.write_text(text, encoding="utf-8")
+    atomic_write(CURRENT_PATH, text)
+    _rotate_history()
     with HISTORY_PATH.open("a", encoding="utf-8") as handle:
         handle.write(text + "\n")
     return CURRENT_PATH
