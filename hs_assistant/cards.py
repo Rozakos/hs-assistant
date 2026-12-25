@@ -27,7 +27,7 @@ def pretty_class(raw: str) -> str:
 
 
 CACHE_PATH = DATA_DIR / "cards.json"
-MAX_CACHE_AGE = 14 * 24 * 3600  # refresh every couple of weeks
+MAX_CACHE_AGE = 7 * 24 * 3600  # patches land about weekly
 
 
 @dataclass(frozen=True)
@@ -43,6 +43,7 @@ class Card:
     rarity: str
     text: str
     collectible: bool
+    mechanics: frozenset = frozenset()
 
     def short(self) -> str:
         """One-line form used in prompts, e.g. '(3) Fireball'."""
@@ -90,6 +91,7 @@ class CardDB:
                 rarity=raw.get("rarity", ""),
                 text=raw.get("text", "") or "",
                 collectible=bool(raw.get("collectible")),
+                mechanics=frozenset(raw.get("mechanics") or ()),
             )
             self._by_card_id[card_id] = card
             self._by_dbf_id[card.dbf_id] = card
@@ -121,7 +123,10 @@ def _download(path: Path) -> list[dict]:
     response.raise_for_status()
     payload = response.json()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload), encoding="utf-8")
+    # Swap in whole: an interrupted write must not leave half a database.
+    tmp = path.with_suffix(".part")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(path)
     return payload
 
 

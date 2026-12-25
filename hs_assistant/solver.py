@@ -1,45 +1,40 @@
-"""Exact search over this turn's attacks.
+"""Search over this turn's attacks.
 
-Everything here is deterministic. The point is not to be clever -- it is to
-stop *guessing* about the two things that have actually lost games in this
-project:
+Two things have lost games in this project: a lethal called through Taunts, and
+Rush minions sent at the face. Neither is a matter of opinion, so neither is
+left to one. Illegal attacks are simply not in the search.
 
-  1. **False lethal.** A lethal was called on the basis that one enemy minion
-     showed [Taunt], while a friendly Scaled Lancer was giving the opponent's
-     whole board Taunt. Every attack got walled. Enumeration cannot make that
-     mistake: a Taunt is either alive in the search state or it is not.
-  2. **Rush sent to face.** Three freshly-summoned Rush Raptors were pointed at
-     the enemy hero. An illegal move is simply not in the action space here.
-
-The search is a DFS over "which attacker hits what", memoised on the defending
-board. Boards cap at seven a side, so the state space is small enough to solve
-exactly -- no heuristics, no sampling, no cutoff.
+The search walks sequences of attacks. Every attacker may go next, in any
+order, because order matters: the small minion has to clear the Taunt *before*
+the big one can go face. Positions that end up the same are merged, and only
+the most promising ones are kept when a board gets huge, so a full board still
+answers in milliseconds.
 
 Two objectives, because a turn has two shapes. Lethal is all-or-nothing, so it
 maximises face damage and ignores what dies getting there. Every other turn is
-about the board, so it maximises trade value with only a mild pull towards the
-face. `solve_attacks` runs the first and falls back to the second, which is the
-order a player actually thinks in.
+about the board, so it maximises trade value with a mild pull towards the face.
 
-Scope is deliberately one turn and attacks only. Spells and battlecries are not
-modelled; the caller passes any extra reach it already knows about as
-`burst_damage`. That keeps this module honest -- it never claims a lethal it
-cannot show the clicks for.
+Scope is one turn and attacks only. Damage from cards is passed in by the
+caller as `burst_damage`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from functools import lru_cache
 
 from .gamestate import BoardMinion, GameState
 
 FACE = "face"
+FACE_ID = -1
 
 TRADE_WEIGHT = 2
 """How much a point of stats is worth against a point of face damage when no
 lethal exists. Two means a clean 3/3-for-nothing trade outweighs six to the
 face, which is roughly right while both players still have a deck."""
+
+BEAM = 160
+"""Positions kept per step. Normal boards never reach it, so the answer is
+exact; it only bites on two nearly full boards of different minions."""
 
 
 @dataclass(frozen=True)
@@ -51,17 +46,35 @@ class Attacker:
     unable to attack at all -- it can still trade."""
     health: int = 1
     divine_shield: bool = False
+    swings: int = 1
+    poisonous: bool = False
+    lifesteal: bool = False
+    is_hero: bool = False
+    ident: int = 0
 
     @property
     def useful(self) -> bool:
-        return self.attack > 0
+        return self.attack > 0 and self.swings > 0
 
     @property
     def value(self) -> int:
         return self.attack + self.health
 
     def survives(self, incoming: int) -> bool:
-        return self.divine_shield or incoming < self.health
+        return incoming <= 0 or self.divine_shield or incoming < self.health
+
+    def after(self, incoming: int, poisoned: bool = False) -> "Attacker":
+        """The attacker once it has swung and taken the hit back."""
+        shield, health = self.divine_shield, self.health
+        if incoming > 0:
+            if shield:
+                shield = False
+            else:
+                health = 0 if poisoned and not self.is_hero else health - incoming
+        return replace(
+            self, health=health, divine_shield=shield,
+            swings=self.swings - 1 if health > 0 else 0,
+        )
 
 
 @dataclass(frozen=True)
@@ -71,6 +84,9 @@ class Defender:
     health: int
     taunt: bool
     divine_shield: bool
+    poisonous: bool = False
+    reborn: bool = False
+    ident: int = 0
 
     @property
     def alive(self) -> bool:
@@ -80,15 +96,21 @@ class Defender:
     def value(self) -> int:
         return self.attack + self.health
 
-    def hit(self, damage: int) -> "Defender":
-        """Apply damage, honouring Divine Shield.
+    def hit(self, damage: int, poisonous: bool = False) -> "Defender":
+        """Apply damage, honouring Divine Shield and Reborn.
 
         A shield absorbs the whole hit regardless of size, so a 10-attack
-        minion into a shielded 1/1 accomplishes nothing but popping it.
+        minion into a shielded 1/1 accomplishes nothing but popping it. A
+        Reborn minion comes straight back with 1 health -- and its Taunt.
         """
+        if damage <= 0:
+            return self
         if self.divine_shield:
             return replace(self, divine_shield=False)
-        return replace(self, health=self.health - damage)
+        health = 0 if poisonous else self.health - damage
+        if health <= 0 and self.reborn:
+            return replace(self, health=1, reborn=False)
+        return replace(self, health=health)
 
 
 @dataclass(frozen=True)
@@ -96,6 +118,8 @@ class Swing:
     attacker: str
     target: str
     note: str = ""
+    attacker_id: int = 0
+    target_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -118,77 +142,130 @@ def _taunts_alive(defenders: tuple[Defender, ...]) -> bool:
     return any(d.alive and d.taunt for d in defenders)
 
 
+def _swing_note(attacker: Attacker, defender: Defender, after: Defender, survives: bool) -> str:
+    killed = not after.alive
+    note = (
+        "pops Divine Shield" if defender.divine_shield
+        else "kills it" if killed
+        else "comes back with 1 hp" if defender.reborn and not after.reborn
+        else f"leaves {after.health} hp"
+    )
+    if attacker.is_hero:
+        return note + (f", you take {defender.attack}" if defender.attack > 0 else "")
+    if killed and survives:
+        note += ", survives"
+    elif not survives:
+        note += ", trades"
+    return note
+
+
 def _search(
     attackers: tuple[Attacker, ...],
     defenders: tuple[Defender, ...],
-    face_weight: int,
-    trade_weight: int,
+    face_weight: float,
+    trade_weight: float,
+    hero_cost: float = 0.5,
+    beam: int = BEAM,
 ) -> tuple[int, int, tuple[Swing, ...]]:
-    """Maximise `face_weight * face + trade_weight * trade`.
+    """Best (face damage, trade score, swings) for the given weights."""
+    # State -> (score, face, trade, swings). Two routes to the same position
+    # keep only the better one, which is what makes trying every order cheap.
+    layer = {(attackers, defenders): (0.0, 0, 0.0, ())}
+    best = (0.0, 0, 0.0, ())
 
-    Taunt is checked *at the moment of each attack*, not up front, so killing
-    the last Taunt mid-sequence correctly opens the face for the attackers that
-    have not swung yet. That ordering is the whole reason this is a search and
-    not a sum.
-
-    Returns (face_damage, trade_score, swings) for the winning branch.
-    """
-
-    @lru_cache(maxsize=None)
-    def best(index: int, board: tuple[Defender, ...]) -> tuple[int, int, int, tuple[Swing, ...]]:
-        if index >= len(attackers):
-            return 0, 0, 0, ()
-
-        attacker = attackers[index]
-        # Skipping is always legal, and is the right move for a 0-attack minion
-        # or a body worth more alive than the trade it can make.
-        best_score, best_face, best_trade, best_swings = best(index + 1, board)
-
-        if attacker.useful:
-            if attacker.can_attack_face and not _taunts_alive(board):
-                _, face, trade, swings = best(index + 1, board)
-                face += attacker.attack
-                score = face_weight * face + trade_weight * trade
-                if score > best_score:
-                    best_score, best_face, best_trade = score, face, trade
-                    best_swings = (
-                        Swing(attacker.name, FACE, f"{attacker.attack} dmg"),
-                    ) + swings
-
-            for i, defender in enumerate(board):
-                if not defender.alive:
+    while layer:
+        following: dict = {}
+        for (mine, theirs), (_score, face, trade, swings) in layer.items():
+            walled = _taunts_alive(theirs)
+            tried: set[Attacker] = set()
+            for i, attacker in enumerate(mine):
+                if not attacker.useful:
                     continue
-                after = defender.hit(attacker.attack)
-                killed = not after.alive
-                survives = attacker.survives(defender.attack)
+                twin = replace(attacker, name="", ident=0)
+                if twin in tried:  # identical minions: one of them is enough
+                    continue
+                tried.add(twin)
 
-                delta = (defender.value if killed else 0)
-                if not survives:
-                    delta -= attacker.value
+                if attacker.can_attack_face and not walled:
+                    moved = mine[:i] + (replace(attacker, swings=attacker.swings - 1),) + mine[i + 1:]
+                    hit = face + attacker.attack
+                    entry = (
+                        face_weight * hit + trade_weight * trade, hit, trade,
+                        swings + (Swing(attacker.name, FACE, f"{attacker.attack} dmg",
+                                        attacker.ident, FACE_ID),),
+                    )
+                    _keep(following, (moved, theirs), entry)
 
-                note = (
-                    "pops Divine Shield" if defender.divine_shield
-                    else "kills it" if killed
-                    else f"leaves {after.health} hp"
-                )
-                if killed and survives:
-                    note += ", survives"
-                elif not survives:
-                    note += ", trades"
+                for j, defender in enumerate(theirs):
+                    if not defender.alive or (walled and not defender.taunt):
+                        continue
+                    after = defender.hit(attacker.attack, attacker.poisonous)
+                    survives = attacker.is_hero or (
+                        attacker.survives(defender.attack)
+                        and not (defender.poisonous and defender.attack > 0
+                                 and not attacker.divine_shield)
+                    )
+                    delta: float = 0
+                    if not after.alive:
+                        delta += defender.value
+                    elif defender.reborn and not after.reborn:
+                        delta += defender.value - 1 - defender.attack / 2
+                    if attacker.is_hero:
+                        delta -= hero_cost * max(0, defender.attack)
+                    elif not survives:
+                        delta -= attacker.value
+                    gained = trade + delta
 
-                new_board = board[:i] + (after,) + board[i + 1:]
-                _, face, trade, swings = best(index + 1, new_board)
-                trade += delta
-                score = face_weight * face + trade_weight * trade
-                if score > best_score:
-                    best_score, best_face, best_trade = score, face, trade
-                    best_swings = (Swing(attacker.name, defender.name, note),) + swings
+                    moved = mine[:i] + (attacker.after(defender.attack, defender.poisonous),) + mine[i + 1:]
+                    board = theirs[:j] + (after,) + theirs[j + 1:]
+                    entry = (
+                        face_weight * face + trade_weight * gained, face, gained,
+                        swings + (Swing(attacker.name, defender.name,
+                                        _swing_note(attacker, defender, after, survives),
+                                        attacker.ident, defender.ident),),
+                    )
+                    _keep(following, (moved, board), entry)
 
-        return best_score, best_face, best_trade, best_swings
+        for entry in following.values():
+            if entry[0] > best[0]:
+                best = entry
+        if len(following) > beam:
+            ranked = sorted(following.items(), key=lambda kv: _promise(kv, face_weight), reverse=True)
+            following = dict(ranked[:beam])
+        layer = following
 
-    _, face, trade, swings = best(0, defenders)
-    best.cache_clear()
-    return face, trade, swings
+    return best[1], int(best[2]), best[3]
+
+
+def _keep(states: dict, key: tuple, entry: tuple) -> None:
+    current = states.get(key)
+    if current is None or entry[0] > current[0]:
+        states[key] = entry
+
+
+def _promise(item: tuple, face_weight: float) -> float:
+    """Rough upper bound, so half-finished kills are not thrown away early."""
+    (mine, theirs), entry = item
+    left = sum(a.attack * a.swings for a in mine if a.useful)
+    wall = sum(d.health + (3 if d.divine_shield else 0) for d in theirs if d.alive and d.taunt)
+    return entry[0] + face_weight * max(0, left - wall)
+
+
+def lethal_attacks(
+    attackers: list[Attacker], defenders: list[Defender], enemy_health: int
+) -> Result | None:
+    """The attacks that kill the hero, or None. Cheap: only Taunts matter."""
+    attackers = tuple(a for a in attackers if a.useful)
+    reach = sum(a.attack * a.swings for a in attackers if a.can_attack_face)
+    if reach < enemy_health:
+        return None
+    walls = tuple(d for d in defenders if d.alive and d.taunt)
+    # Big minions first gives the plainest order when several work.
+    ordered = tuple(sorted(attackers, key=lambda a: a.attack, reverse=True))
+    face, trade, swings = _search(ordered, walls, face_weight=1, trade_weight=0)
+    if face < enemy_health:
+        return None
+    return Result(face_damage=face, swings=swings, lethal=True, trade_score=trade)
 
 
 def solve_attacks(
@@ -196,76 +273,85 @@ def solve_attacks(
     defenders: list[Defender],
     enemy_health: int,
     burst_damage: int = 0,
+    face_weight: float = 1,
+    trade_weight: float = TRADE_WEIGHT,
+    hero_cost: float = 0.5,
+    beam: int = 64,
 ) -> Result:
     """Best attack sequence, and whether it is lethal.
 
     Lethal is checked first and on its own terms: when the hero can be killed,
-    nothing that dies on the way matters. Only if that fails does the search run
-    again for board value.
+    nothing that dies on the way matters. Only if that fails does the search
+    run again for board value.
 
     `burst_damage` is damage the caller has already committed to from outside
     the combat step -- a hero power, a burn spell. It counts towards lethal but
-    never justifies a swing, so the returned clicks stay exactly what the search
-    proved.
+    never justifies a swing.
     """
-    attackers, defenders = tuple(attackers), tuple(defenders)
-
-    face, trade, swings = _search(attackers, defenders, face_weight=1, trade_weight=0)
-    if face + burst_damage >= enemy_health:
-        return Result(face_damage=face, swings=swings, lethal=True, trade_score=trade)
+    kill = lethal_attacks(attackers, defenders, enemy_health - burst_damage)
+    if kill is not None:
+        return kill
 
     face, trade, swings = _search(
-        attackers, defenders, face_weight=1, trade_weight=TRADE_WEIGHT
+        tuple(a for a in attackers if a.useful),
+        tuple(d for d in defenders if d.alive),
+        face_weight, trade_weight, hero_cost, beam,
     )
     return Result(face_damage=face, swings=swings, lethal=False, trade_score=trade)
 
 
-def _to_attacker(minion: BoardMinion) -> Attacker:
+def to_attacker(minion: BoardMinion) -> Attacker:
     return Attacker(
         name=minion.card.name if minion.card else (minion.card_id or "minion"),
         attack=minion.attack,
         can_attack_face=minion.can_attack_face,
         health=minion.health,
-        divine_shield=minion.divine_shield,
+        divine_shield=minion.divine_shield or minion.immune,
+        swings=minion.attacks_left,
+        poisonous=minion.poisonous,
+        lifesteal=minion.lifesteal,
+        ident=minion.entity_id,
     )
 
 
-def _to_defender(minion: BoardMinion) -> Defender:
+def to_defender(minion: BoardMinion) -> Defender:
     return Defender(
         name=minion.card.name if minion.card else (minion.card_id or "minion"),
         attack=minion.attack,
         health=minion.health,
         taunt=minion.taunt,
         divine_shield=minion.divine_shield,
+        poisonous=minion.poisonous,
+        reborn=minion.reborn,
+        ident=minion.entity_id,
     )
 
 
-def solve_state(
-    state: GameState,
-    hero_attack: int = 0,
-    burst_damage: int = 0,
-) -> Result:
-    """Run the search against the live game state.
-
-    `hero_attack` is passed in rather than read off the state because weapons
-    are not tracked yet -- see the note in snapshot.py. Passing 0 simply omits
-    the hero from the search, which errs towards *not* claiming a lethal.
-    """
+def combatants(state: GameState, hero_attack: int | None = None) -> tuple[list[Attacker], list[Defender]]:
+    """Both sides of this turn's combat as the search wants them."""
     me, them = state.local_player_id, state.opponent_player_id
-
-    attackers = [
-        _to_attacker(m) for m in state.board(me) if m.can_attack and not m.dormant
-    ]
+    attackers = [to_attacker(m) for m in state.board(me) if m.can_attack and not m.dormant]
+    if hero_attack is None:
+        hero_attack = state.hero_attack(me)
     if hero_attack > 0:
-        # The hero is never Rush-restricted; if it can swing at all it can go
-        # face. Health is left at the default because the hero trading with a
-        # minion is a decision the player makes, not one worth searching.
-        attackers.append(Attacker("Hero", hero_attack, can_attack_face=True))
+        hero = state.hero(me)
+        health, armor = state.hero_health(me)
+        attackers.append(
+            Attacker("Your hero", hero_attack, True, health=max(1, health + armor),
+                     is_hero=True, ident=hero.entity_id if hero else 0)
+        )
+    # Asleep, stealthed and immune minions cannot be attacked and their Taunt
+    # stops nothing.
+    defenders = [to_defender(m) for m in state.board(them) if m.attackable]
+    return attackers, defenders
 
-    # Dormant minions are on the board but not in play: they cannot be attacked
-    # and their Taunt walls nothing. Leaving them in would both invent illegal
-    # targets and hide lethals behind a Taunt that does not exist.
-    defenders = [_to_defender(m) for m in state.board(them) if m.attackable]
-    health, armor = state.hero_health(them)
 
+def solve_state(
+    state: GameState, hero_attack: int | None = None, burst_damage: int = 0
+) -> Result:
+    """Run the search against the live game state."""
+    attackers, defenders = combatants(state, hero_attack)
+    health, armor = state.hero_health(state.opponent_player_id)
+    if state.hero_immune(state.opponent_player_id):
+        attackers = [replace(a, can_attack_face=False) for a in attackers]
     return solve_attacks(attackers, defenders, health + armor, burst_damage)

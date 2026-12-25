@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .cards import CardDB, Card, clean_card_text, pretty_class
-from .powerlog import Event
+from .powerlog import Event, Option
 
 ZONE_DECK = "DECK"
 ZONE_HAND = "HAND"
@@ -42,6 +42,15 @@ class Entity:
     from_deck: bool = False
     """True if this entity was first seen sitting in a deck (rather than
     created mid-game by another card). Lets us track deck depletion exactly."""
+    original: bool = False
+    """In a deck when the game began, so it belongs to the decklist. Copies
+    shuffled in later are from_deck but not original."""
+    base_card_id: str = ""
+    """What it was before the game transformed it."""
+    hand_turn: int = 0
+    """Turn it entered its owner's hand."""
+    opening: bool = False
+    """Dealt in the opening hand and not swapped away: a kept card."""
 
     def tag(self, name: str, default: str = "") -> str:
         return self.tags.get(name, default)
@@ -103,18 +112,36 @@ class BoardMinion:
     anything. The log states this outright via the DORMANT and UNTOUCHABLE
     tags -- it was previously only visible as prose in the card text, which
     meant the whole Dreadseed package read as a live board."""
+    entity_id: int = 0
+    immune: bool = False
+    poisonous: bool = False
+    lifesteal: bool = False
+    reborn: bool = False
+    elusive: bool = False
+    deathrattle: bool = False
+    spell_power: int = 0
+    attacks_left: int = 1
+    """How many more times it may swing this turn (Windfury and friends)."""
+    no_face: bool = False
+    """Barred from the enemy hero this turn, whatever the reason."""
 
     @property
     def attackable(self) -> bool:
         """Can the opponent's attackers actually pick this as a target?"""
-        return not self.dormant
+        return not (self.dormant or self.stealth or self.immune)
+
+    @property
+    def walls(self) -> bool:
+        """Does its Taunt really stop attacks? Not while asleep, stealthed or
+        immune."""
+        return self.taunt and self.attackable
 
     @property
     def can_attack_face(self) -> bool:
         """Rush is not Charge: a Rush minion can hit minions the turn it lands,
         but not the enemy hero. Getting this wrong turns a planned lethal into
         an illegal click, so it is tracked separately from can_attack."""
-        if self.dormant or not self.can_attack:
+        if self.dormant or self.no_face or not self.can_attack:
             return False
         if self.summoned_this_turn and self.rush and not self.charge:
             return False
@@ -137,6 +164,12 @@ class BoardMinion:
                 ("Divine Shield", self.divine_shield),
                 ("Stealth", self.stealth),
                 ("Frozen", self.frozen),
+                ("Immune", self.immune),
+                ("Poisonous", self.poisonous),
+                ("Lifesteal", self.lifesteal),
+                ("Reborn", self.reborn),
+                ("Elusive", self.elusive),
+                (f"{self.attacks_left} attacks left", self.can_attack and self.attacks_left > 1),
             )
             if on
         ]
@@ -152,11 +185,87 @@ class BoardMinion:
         return line
 
 
+@dataclass
+class HandCard:
+    """A card in hand as it is right now: real cost and stats, not printed ones."""
+
+    entity_id: int
+    card: Card | None
+    cost: int
+    attack: int
+    health: int
+    position: int
+    playable: bool | None = None
+    """The game's own verdict. None when it has not told us yet."""
+    targets: tuple[int, ...] = ()
+    needs_target: bool = False
+    rush: bool = False
+    charge: bool = False
+    reason: str = ""
+
+    @property
+    def name(self) -> str:
+        return self.card.name if self.card else "Unknown card"
+
+    def describe(self) -> str:
+        if self.card is None:
+            return "(hidden card)"
+        printed = self.card.cost
+        line = f"({self.cost}) {self.card.name}"
+        if printed is not None and printed != self.cost:
+            line += f" [normally {printed}]"
+        if self.card.card_type in ("MINION", "WEAPON"):
+            line += f" - {self.attack}/{self.health}"
+        if self.card.card_type not in ("MINION", "SPELL"):
+            line += f" - {self.card.card_type.title()}"
+        if self.card.text:
+            line += f" - {clean_card_text(self.card.text)}"
+        return line
+
+
+@dataclass
+class HandSlot:
+    """One card in the opponent's hand, as far as anyone can know it."""
+
+    card: Card | None
+    held: int
+    kept: bool
+    created_by: str
+    coin: bool = False
+
+
+@dataclass
+class Weapon:
+    card: Card | None
+    attack: int
+    durability: int
+
+    @property
+    def name(self) -> str:
+        return self.card.name if self.card else "Weapon"
+
+
+REFUSALS = {
+    "REQ_ENOUGH_MANA": "not enough mana",
+    "REQ_NOT_MINION_JUST_PLAYED": "just played",
+    "REQ_NOT_EXHAUSTED_HERO_POWER": "already used",
+    "REQ_NOT_EXHAUSTED_ACTIVATE": "already used",
+    "REQ_MINION_CAP": "board is full",
+    "REQ_ATTACK_GREATER_THAN_0": "no attack",
+}
+
+# Tags that move after the list of legal moves is printed without changing it.
+_COSMETIC_TAGS = {"TIMEOUT", "TURN_START", "LAST_AFFECTED_BY", "MULLIGAN_STATE"}
+
+
 class GameState:
     """Accumulates Power.log events into a queryable snapshot of the game."""
 
     def __init__(self, card_db: CardDB):
         self.cards = card_db
+        self.version = 0
+        """Goes up with every event, so callers can tell cheaply whether
+        anything happened since they last looked."""
         self.reset()
 
     # -- lifecycle ---------------------------------------------------------
@@ -172,6 +281,39 @@ class GameState:
         self.result: str = ""
         self.in_game: bool = False
         self._name_to_player: dict[str, int] = {}
+        self._options: dict[int, Option] | None = None
+        self._swapping = False
+        self.game_type = ""
+        self.format_type = ""
+
+    @property
+    def game_kind(self) -> str:
+        """standard | wild | arena | other: which decks to expect."""
+        if "ARENA" in self.game_type:
+            return "arena"
+        if self.game_type in ("GT_RANKED", "GT_CASUAL", "GT_VS_FRIEND", ""):
+            return {"FT_STANDARD": "standard", "FT_WILD": "wild"}.get(self.format_type, "other")
+        return "other"
+
+    def _on_game_info(self, event: Event) -> None:
+        if event.tag == "GameType":
+            self.game_type = event.value
+        elif event.tag == "FormatType":
+            self.format_type = event.value
+
+    def _entered_hand(self, entity: Entity) -> None:
+        entity.hand_turn = self.turn
+        # Replacements arrive once the choices are in; the first deal is before.
+        entity.opening = self.turn <= 1 and self.step in ("", "BEGIN_MULLIGAN") and not self._swapping
+
+    @property
+    def options(self) -> dict[int, Option] | None:
+        """Every move the game would accept right now, straight from the log.
+
+        None when it is not our move, or when something has happened since the
+        list was printed -- an outdated list is worse than none.
+        """
+        return self._options
 
     @property
     def opponent_player_id(self) -> int | None:
@@ -184,7 +326,13 @@ class GameState:
     def apply(self, event: Event) -> None:
         handler = getattr(self, f"_on_{event.kind}", None)
         if handler is not None:
+            self.version += 1
+            if event.tag not in _COSMETIC_TAGS:
+                self._options = None
             handler(event)
+
+    def _on_options(self, event: Event) -> None:
+        self._options = event.options if self.is_local_turn() else None
 
     def _entity(self, entity_id: int) -> Entity:
         entity = self.entities.get(entity_id)
@@ -229,6 +377,10 @@ class GameState:
         entity.tags.update(event.tags)
         if entity.zone == ZONE_DECK:
             entity.from_deck = True
+            # CREATE_GAME lays out both decks before the first step begins.
+            entity.original = not self.step and self.turn <= 1
+        elif entity.zone == ZONE_HAND:
+            self._entered_hand(entity)
         self._maybe_identify_local_player(entity)
 
     def _on_show_entity(self, event: Event) -> None:
@@ -241,9 +393,16 @@ class GameState:
         # knew it was in a deck, keep that origin.
         if entity.zone == ZONE_DECK or event.tags.get("ZONE") == ZONE_DECK:
             entity.from_deck = True
+        before = entity.zone
         entity.tags.update(event.tags)
+        if entity.zone == ZONE_HAND and before != ZONE_HAND:
+            self._entered_hand(entity)
 
-    _on_change_entity = _on_show_entity
+    def _on_change_entity(self, event: Event) -> None:
+        if event.entity_id is not None:
+            entity = self._entity(event.entity_id)
+            entity.base_card_id = entity.base_card_id or entity.card_id
+        self._on_show_entity(event)
 
     def _on_tag_change(self, event: Event) -> None:
         entity_id = event.entity_id
@@ -255,10 +414,17 @@ class GameState:
         entity = self._entity(entity_id)
         if event.entity is not None and event.entity.card_id and not entity.card_id:
             entity.card_id = event.entity.card_id
+        before = entity.zone
         entity.tags[event.tag] = event.value
 
-        if event.tag == "ZONE" and event.value == ZONE_DECK:
-            entity.from_deck = True
+        if event.tag == "ZONE":
+            if event.value == ZONE_DECK:
+                entity.from_deck = True
+                if before == ZONE_HAND and self.turn <= 1:
+                    self._swapping = True  # mulligan: this one was sent back
+                    entity.opening = False
+            elif event.value == ZONE_HAND and before != ZONE_HAND:
+                self._entered_hand(entity)
 
         if entity_id == self.game_entity_id:
             self._refresh_game_tags()
@@ -359,37 +525,166 @@ class GameState:
         other = self.opponent_player_id if player_id == self.local_player_id else self.local_player_id
         aura_taunt = self._grants_enemy_taunt(other)
 
-        result = []
-        for entity in minions:
-            max_health = entity.int_tag("HEALTH")
-            damage = entity.int_tag("DAMAGE")
+        mine = player_id == self.local_player_id
+        return [self._minion(e, aura_taunt, mine) for e in minions]
+
+    def _attacks_left(self, entity: Entity) -> int:
+        allowed = 1 + entity.int_tag("EXTRA_ATTACKS_THIS_TURN")
+        if entity.int_tag("MEGA_WINDFURY") or entity.int_tag("WINDFURY") >= 3:
+            allowed += 3
+        elif entity.int_tag("WINDFURY"):
+            allowed += 1
+        return max(0, allowed - entity.int_tag("NUM_ATTACKS_THIS_TURN"))
+
+    def _minion(self, entity: Entity, aura_taunt: bool, mine: bool) -> BoardMinion:
+        max_health = entity.int_tag("HEALTH")
+        card = self.card_for(entity)
+        mechanics = card.mechanics if card else frozenset()
+        dormant = entity.int_tag("DORMANT") == 1 or entity.int_tag("UNTOUCHABLE") == 1
+        # EXHAUSTED stays set on a minion that just landed with Rush; the game
+        # lifts it through ATTACKABLE_BY_RUSH, for minions only.
+        rushing = entity.int_tag("ATTACKABLE_BY_RUSH") == 1
+        charge = entity.int_tag("CHARGE") == 1
+        attacks_left = self._attacks_left(entity)
+        can_attack = (
+            attacks_left > 0
+            and (entity.int_tag("EXHAUSTED") == 0 or rushing or charge)
+            and not dormant
+            and entity.int_tag("FROZEN") == 0
+            and entity.int_tag("CANT_ATTACK") == 0
+        )
+
+        # The game's own list settles it whenever we have it.
+        option = self._options.get(entity.entity_id) if (mine and self._options) else None
+        if option is not None:
+            can_attack = option.ok and bool(option.targets)
+
+        return BoardMinion(
+            card=card,
+            card_id=entity.card_id,
+            attack=entity.int_tag("ATK"),
+            health=max_health - entity.int_tag("DAMAGE"),
+            max_health=max_health,
+            position=entity.int_tag("ZONE_POSITION"),
+            taunt=entity.int_tag("TAUNT") == 1 or aura_taunt,
+            taunt_from_aura=aura_taunt and entity.int_tag("TAUNT") != 1,
+            divine_shield=entity.int_tag("DIVINE_SHIELD") == 1,
+            stealth=entity.int_tag("STEALTH") == 1,
+            frozen=entity.int_tag("FROZEN") == 1,
+            can_attack=can_attack,
+            rush=rushing or entity.int_tag("RUSH") == 1,
+            charge=charge,
+            # The turn counter tag is only written once it moves, so a minion
+            # that has been here for turns can lack it. JUST_PLAYED is exact.
+            summoned_this_turn=rushing or entity.int_tag("JUST_PLAYED") == 1,
+            dormant=dormant,
+            entity_id=entity.entity_id,
+            immune=entity.int_tag("IMMUNE") == 1,
+            poisonous=entity.int_tag("POISONOUS") == 1 or entity.int_tag("VENOMOUS") == 1,
+            lifesteal=entity.int_tag("LIFESTEAL") == 1,
+            reborn=entity.int_tag("REBORN") == 1,
+            elusive=entity.int_tag("ELUSIVE") == 1
+            or entity.int_tag("CANT_BE_TARGETED_BY_SPELLS") == 1,
+            deathrattle=entity.int_tag("DEATHRATTLE") == 1 or "DEATHRATTLE" in mechanics,
+            spell_power=entity.int_tag("SPELLPOWER"),
+            attacks_left=max(1, attacks_left),
+            no_face=(rushing and not charge)
+            or entity.int_tag("CANNOT_ATTACK_HEROES") == 1
+            or entity.int_tag("CANT_ATTACK_HEROES") == 1,
+        )
+
+    def hand_cards(self, player_id: int | None) -> list[HandCard]:
+        """The hand with live costs, stats and what the game lets you play."""
+        cards = []
+        entities = sorted(
+            self._entities_in(ZONE_HAND, player_id),
+            key=lambda e: e.int_tag("ZONE_POSITION", 99),
+        )
+        options = self._options if player_id == self.local_player_id else None
+        for entity in entities:
             card = self.card_for(entity)
-            # Keywords live on the tag when granted mid-game, and in the card
-            # text when printed on the card. Check both.
-            text = (card.text or "") if card else ""
-            result.append(
-                BoardMinion(
+            option = options.get(entity.entity_id) if options else None
+            cards.append(
+                HandCard(
+                    entity_id=entity.entity_id,
                     card=card,
-                    card_id=entity.card_id,
-                    attack=entity.int_tag("ATK"),
-                    health=max_health - damage,
-                    max_health=max_health,
-                    position=entity.int_tag("ZONE_POSITION"),
-                    taunt=entity.int_tag("TAUNT") == 1 or aura_taunt,
-                    taunt_from_aura=aura_taunt and entity.int_tag("TAUNT") != 1,
-                    divine_shield=entity.int_tag("DIVINE_SHIELD") == 1,
-                    stealth=entity.int_tag("STEALTH") == 1,
-                    frozen=entity.int_tag("FROZEN") == 1,
-                    can_attack=entity.int_tag("EXHAUSTED") == 0
-                    and entity.int_tag("NUM_ATTACKS_THIS_TURN") < 1 + entity.int_tag("WINDFURY"),
-                    rush=entity.int_tag("RUSH") == 1 or "Rush" in text,
-                    charge=entity.int_tag("CHARGE") == 1 or "Charge" in text,
-                    summoned_this_turn=entity.int_tag("NUM_TURNS_IN_PLAY") == 0,
-                    dormant=entity.int_tag("DORMANT") == 1
-                    or entity.int_tag("UNTOUCHABLE") == 1,
+                    cost=max(0, entity.int_tag("COST", (card.cost or 0) if card else 0)),
+                    attack=entity.int_tag("ATK", (card.attack or 0) if card else 0),
+                    health=entity.int_tag("HEALTH", (card.health or 0) if card else 0),
+                    position=entity.int_tag("ZONE_POSITION", 99),
+                    playable=None if options is None else bool(option and option.ok),
+                    targets=tuple(option.targets) if option else (),
+                    needs_target=bool(option and option.has_target_list),
+                    rush=entity.int_tag("RUSH") == 1,
+                    charge=entity.int_tag("CHARGE") == 1,
+                    reason="" if option is None or option.ok
+                    else REFUSALS.get(option.error, "not playable now"),
                 )
             )
-        return result
+        return cards
+
+    def weapon(self, player_id: int | None) -> Weapon | None:
+        for entity in self._entities_in(ZONE_PLAY, player_id):
+            if entity.card_type == "WEAPON":
+                durability = entity.int_tag("DURABILITY") or entity.int_tag("HEALTH")
+                return Weapon(
+                    self.card_for(entity),
+                    entity.int_tag("ATK"),
+                    durability - entity.int_tag("DAMAGE"),
+                )
+        return None
+
+    def hero_attack(self, player_id: int | None) -> int:
+        """Attack the hero can still use this turn, weapon and buffs included.
+
+        The game keeps the total on the hero during its owner's turn, so the
+        weapon must not be added on top.
+        """
+        hero = self.hero(player_id)
+        if hero is None:
+            return 0
+        if self._options is not None and player_id == self.local_player_id:
+            option = self._options.get(hero.entity_id)
+            if option is not None:
+                return hero.int_tag("ATK") if option.ok and option.targets else 0
+        if hero.int_tag("FROZEN") or hero.int_tag("EXHAUSTED") or not self._attacks_left(hero):
+            return 0
+        return hero.int_tag("ATK")
+
+    def hero_immune(self, player_id: int | None) -> bool:
+        hero = self.hero(player_id)
+        return hero is not None and hero.int_tag("IMMUNE") == 1
+
+    def spell_power(self, player_id: int | None) -> int:
+        return sum(m.spell_power for m in self.board(player_id))
+
+    def vitals(self) -> dict:
+        """The handful of numbers worth showing at a glance."""
+        me, them = self.local_player_id, self.opponent_player_id
+        my_hp, my_armor = self.hero_health(me)
+        opp_hp, opp_armor = self.hero_health(them)
+        mana, crystals = self.mana(me)
+        weapon = self.weapon(me)
+        their_weapon = self.weapon(them)
+        return {
+            "my_hp": my_hp, "my_armor": my_armor,
+            "opp_hp": opp_hp, "opp_armor": opp_armor,
+            "mana": mana, "crystals": crystals,
+            "my_hand": self.hand_size(me), "opp_hand": self.hand_size(them),
+            "my_deck": self.deck_count(me), "opp_deck": self.deck_count(them),
+            "my_attack": self.hero_attack(me) + sum(
+                m.attack * m.attacks_left for m in self.board(me) if m.can_attack_face
+            ),
+            "opp_attack": (their_weapon.attack if their_weapon else 0) + sum(
+                m.attack for m in self.board(them) if not m.dormant and not m.frozen
+            ),
+            "opp_secrets": len(self._entities_in(ZONE_SECRET, them)),
+            "turn": self.turn,
+            "your_turn": self.is_local_turn(),
+            "my_class": self.hero_class(me), "opp_class": self.hero_class(them),
+            "in_mulligan": self.in_mulligan,
+            "weapon": f"{weapon.name} {weapon.attack}/{weapon.durability}" if weapon else "",
+        }
 
     def secrets(self, player_id: int | None) -> list[Card | None]:
         return [self.card_for(e) for e in self._entities_in(ZONE_SECRET, player_id)]
@@ -534,6 +829,54 @@ class GameState:
         archetype matching, so a card they were merely offered would skew it.
         """
         return self._opponent_cards_in(COMMITTED_ZONES)
+
+    def _creator_of(self, entity: Entity) -> str:
+        for tag in ("DISPLAYED_CREATOR", "CREATOR"):
+            source = self.entities.get(entity.int_tag(tag))
+            card = self.card_for(source) if source else None
+            if card is not None:
+                return card.name
+        return ""
+
+    def opponent_hand(self) -> list[HandSlot]:
+        """Their hand left to right: how long each card has sat there, whether
+        it survived the mulligan, and what made it."""
+        slots = []
+        for entity in sorted(
+            self._entities_in(ZONE_HAND, self.opponent_player_id),
+            key=lambda e: e.int_tag("ZONE_POSITION", 99),
+        ):
+            card = self.card_for(entity)
+            created = "" if entity.original else self._creator_of(entity)
+            # The Coin is the only card made during the opening deal.
+            coin = (card is not None and card.name == "The Coin") or (
+                not entity.original and entity.opening and not created
+            )
+            slots.append(
+                HandSlot(
+                    card=card,
+                    held=max(0, (self.turn + 1) // 2 - (entity.hand_turn + 1) // 2),
+                    kept=entity.original and entity.opening,
+                    created_by=created,
+                    coin=coin,
+                )
+            )
+        return slots
+
+    def opponent_deck_cards(self) -> list[Card]:
+        """Cards we have seen that were in their decklist from the start.
+
+        Leaves out anything Discovered, copied or created: those say nothing
+        about the list they queued with.
+        """
+        seen = []
+        for entity in self.entities.values():
+            if not entity.original or entity.controller != self.opponent_player_id:
+                continue
+            card = self.cards.by_card_id(entity.base_card_id or entity.card_id)
+            if card is not None and card.card_type not in NON_DECK_CARD_TYPES:
+                seen.append(card)
+        return seen
 
     def opponent_known_hand(self) -> list[Card]:
         """Opponent cards sitting in their hand whose identity we happen to know

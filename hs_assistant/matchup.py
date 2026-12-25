@@ -40,6 +40,11 @@ class Matchup:
     unseen: list[str] = None
     """Signature cards of the matched archetype we have NOT seen yet -- i.e.
     still in their hand or deck. This is the prediction."""
+    guesses: list[tuple[str, int]] = None
+    """Up to three likely decks with a percentage."""
+    note: str = ""
+    likely: list = None
+    """predict.Likely entries: cards they may hold, most relevant first."""
 
     def __post_init__(self) -> None:
         if self.matched_cards is None:
@@ -48,6 +53,10 @@ class Matchup:
             self.threats = []
         if self.unseen is None:
             self.unseen = []
+        if self.guesses is None:
+            self.guesses = []
+        if self.likely is None:
+            self.likely = []
 
     def describe(self) -> str:
         if not self.hero_class:
