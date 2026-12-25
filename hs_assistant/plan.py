@@ -135,6 +135,9 @@ class Plan:
     provisional: bool = False
     """Written during the opponent's turn, so it predates their plays and your
     draw. Shown as a draft until recomputed against the real board."""
+    source: str = "claude"
+    """Who wrote it: local (built-in planner) | claude."""
+    lethal: bool = False
 
     @property
     def is_empty(self) -> bool:
@@ -172,6 +175,10 @@ class Plan:
             steps=steps,
             watch_for=[w for w in data.get("watch_for", []) if isinstance(w, str)],
             mana_spent=int(data.get("mana_spent") or 0),
+            for_turn=int(data.get("for_turn") or 0),
+            provisional=bool(data.get("provisional")),
+            source=str(data.get("source") or "claude"),
+            lethal=bool(data.get("lethal")),
         )
 
     def write(self, path: Path | None = None) -> Path:

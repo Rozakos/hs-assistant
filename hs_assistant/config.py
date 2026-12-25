@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import json
 import os
-import winreg
 from dataclasses import dataclass, asdict
 from pathlib import Path
+
+try:
+    import winreg
+except ImportError:  # tests and tooling also run off Windows
+    winreg = None
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config.json"
@@ -21,6 +25,8 @@ STATE_DIR = PROJECT_ROOT / "state"
 
 def _find_hearthstone_install() -> Path | None:
     """Locate the Hearthstone install directory via the uninstall registry key."""
+    if winreg is None:
+        return None
     for hive, key in (
         (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Hearthstone"),
         (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Hearthstone"),
@@ -102,7 +108,7 @@ class Config:
 
     @property
     def log_config_path(self) -> Path:
-        return Path(os.environ["LOCALAPPDATA"]) / "Blizzard" / "Hearthstone" / "log.config"
+        return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Blizzard" / "Hearthstone" / "log.config"
 
     @classmethod
     def load(cls) -> "Config":

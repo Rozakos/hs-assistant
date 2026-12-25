@@ -37,7 +37,7 @@ WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 
-_user32 = ctypes.windll.user32
+_user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None
 
 
 def _make_click_through(hwnd: int) -> None:
@@ -76,6 +76,8 @@ class InGameOverlay:
 
     def _ensure_styles(self) -> None:
         """Apply click-through once the window actually has a handle."""
+        if _user32 is None:
+            return
         if self._styled:
             return
         self.window.update_idletasks()

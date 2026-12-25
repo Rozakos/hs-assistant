@@ -18,7 +18,8 @@ import mss.tools
 
 from .config import CAPTURE_DIR
 
-_user32 = ctypes.windll.user32
+_user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None
+"""None off Windows, so the module still imports for tests."""
 
 
 class _Rect(ctypes.Structure):
@@ -32,6 +33,8 @@ class _Rect(ctypes.Structure):
 
 def find_hearthstone_window() -> dict | None:
     """Bounding box of the Hearthstone window, or None if it isn't running."""
+    if _user32 is None:
+        return None
     handle = _user32.FindWindowW(None, "Hearthstone")
     if not handle or not _user32.IsWindowVisible(handle):
         return None
