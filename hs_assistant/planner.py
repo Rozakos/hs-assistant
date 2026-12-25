@@ -512,18 +512,19 @@ def _write(table: _Table, line: Line, unsure: list[str], matchup: Matchup | None
     if line.lethal:
         summary = "LETHAL: kill them this turn"
     elif not steps:
-        summary = "Nothing worth doing, end the turn"
         steps = [Step("end_turn", note="hold your cards")]
+        summary = "Nothing here I am sure of" if unsure else "Nothing worth doing, end the turn"
     else:
-        parts = [f"use {spent} of {table.mana} mana"] if table.mana else []
+        available = table.mana + any(p.coin for p in line.plays)
+        parts = [f"use {spent} of {available} mana"] if available else []
         if face:
             parts.append(f"{face} to face")
         kills = sum("kills it" in s.note for s in line.combat.swings)
         if kills:
             parts.append(f"{kills} trade" + ("s" if kills > 1 else ""))
         summary = ", ".join(parts).capitalize() or "Small turn"
-        if unsure:
-            summary += ". Judge yourself: " + ", ".join(dict.fromkeys(unsure[:3]))
+    if unsure and not line.lethal:
+        summary += ". Judge yourself: " + ", ".join(dict.fromkeys(unsure[:3]))
 
     watch = []
     if len(table.state.secrets(table.state.opponent_player_id)):

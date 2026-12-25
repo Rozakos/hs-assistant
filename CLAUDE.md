@@ -54,29 +54,25 @@ The only fix once it happens is a full Hearthstone restart.
 ## Architecture
 
 ```
-Decks.log ──► decks.DeckWatcher ──► TrackedDeck (your 30 cards, from deckstring)
-                                          │
-Power.log ──► logreader.LogTailer         │
-                    │                     │
-                    ▼                     │
-            powerlog.PowerLogParser       │
-                    │ Events              │
-                    ▼                     ▼
-            gamestate.GameState ──► advisor.Advisor ──► Claude ──► Plan
-                    │                     ▲                         │
-                    ├──► matchup ─────────┘                         │
-                    │    ArchetypeMatcher                           ▼
-                    │                                    state/plan.json
-                    ▼                                          │
-            snapshot.write() ──► state/current.txt              ▼
-                    (coach mode / debugging)            overlay.Overlay
-                                                               ▲
-                    capture.ScreenCapture ─────────────────────┘
-                    art.TileCache (card images)
+Decks.log ──► decks.DeckWatcher ──► TrackedDeck ─────────────┐
+                                                             │
+Power.log ──► logreader.LogTailer ──► powerlog ──► gamestate.GameState
+                                                             │
+   public statistics ──► meta.MetaStore ──► predict.Predictor ──► Matchup
+     (once a day)                                            │
+                                                             ▼
+                      planner.quick_plan  (solver + effects, ~1 ms)
+                                                             │
+                                       local Plan, shown at once
+                                                             │
+        on Ask (or each turn, if set) ──► advisor.Advisor ──► Claude ──► Plan
+                                                             ▼
+        snapshot.write() ──► state/current.txt      overlay.Overlay + ingame
 ```
 
 `app.Assistant` owns all of it and drives one non-blocking `tick()` from the
-tkinter event loop.
+tkinter event loop. The local plan always shows first. A Claude answer replaces
+it only while the board it was asked about is still the board on the table.
 
 ## Module map
 
@@ -84,16 +80,22 @@ tkinter event loop.
 | --- | --- |
 | `config.py` | Paths, model, capture and overlay settings. Registry lookup for the install dir. `config.json` overrides, then env vars. |
 | `logconfig.py` | Writes `log.config`. See the size-cap section above. |
-| `cards.py` | HearthstoneJSON card DB → `data/cards.json`, refreshed every 14 days. Lookup by card id, dbfId **and name**. |
+| `cards.py` | HearthstoneJSON card DB → `data/cards.json`, refreshed every 7 days. Lookup by card id, dbfId **and name**. |
 | `deckstring.py` | Base64 + varint deckstring decoder, including sideboards. |
 | `logreader.py` | Tails a log file, follows session-folder rotation, handles truncation. |
 | `powerlog.py` | Line → `Event`. Indentation-sensitive: tag lines attach to the preceding entity block. |
 | `gamestate.py` | `Event` → queryable state: zones, mana, health, board, secrets, hand, deck depletion, mulligan. |
 | `decks.py` | Parses `Decks.log`; `TrackedDeck.remaining()` does the "cards left" math. |
-| `matchup.py` | Rule-based archetype scoring, plus `unseen` — the prediction of what they still hold. |
+| `effects.py` | Card text → the effects that are certain (damage, destroy, armour, heal, draw). `complete=False` when any part of the text is not understood. |
+| `planner.py` | The instant plan: affordable card combinations × `solver`, scored. Also the mulligan. |
+| `meta.py` | Downloads and boils down Firestone's public statistics, at most daily, on its own thread. |
+| `predict.py` | Opponent deck guess, per-card chance to be in hand, rows and hand slots for the overlay. |
+| `matchup.py` | `Matchup`, and the old rule-based archetype scoring: the fallback when no statistics are available. |
+| `claude_cli.py` | Runs the `claude` command as the second route to Claude, on the user's own login. |
+| `theme.py` | Overlay colours, fonts and sizes. |
 | `importer.py` | Builds `data/archetypes.json` from pasted decklists. Works out signature vs common cards itself. |
 | `advisor.py` | Builds the prompt, calls Claude with **structured output**, writes the resulting `Plan`. |
-| `solver.py` | Exact enumeration of this turn's attacks. Lethal first, then trades. See below. |
+| `solver.py` | Search over this turn's attack orders, weapon included. Lethal first, then trades. See below. |
 | `plan.py` | `Plan`/`Step` model + JSON schema. The contract between advisor and UI. |
 | `snapshot.py` | Renders state to `state/current.txt`. Powers coach mode and is the debug view of what the model was told. |
 | `art.py` | Card tiles from HearthstoneJSON's CDN, cached to `data/tiles/`, downloaded on worker threads. |
@@ -141,20 +143,69 @@ Every expensive coaching mistake in this project was arithmetic, not judgement:
 a lethal called through five aura-granted Taunts, Rush minions pointed at the
 face. Those are not opinions, so they are no longer left to one.
 
-`solve_state()` enumerates every legal assignment of attackers to targets with
-Taunt, Rush, Divine Shield and dormancy enforced, and its verdict is injected
-into the prompt as `SOLVED COMBAT`. Two objectives, in order:
+`solve_state()` searches attack orders with Taunt, Rush, Divine Shield, Reborn,
+Poisonous, Lifesteal, Windfury, dormancy, immunity and the hero's weapon
+enforced, and its verdict goes into the prompt as `SOLVED COMBAT`. Two
+objectives, in order:
 
-1. **Lethal** — maximise face damage, ignore what dies getting there.
-2. **Otherwise** — maximise trade value (`TRADE_WEIGHT` = 2 stat points per
-   point of face damage). Break-even trades are declined; the bodies are worth
-   more than the swap.
+1. **Lethal** — `lethal_attacks()`; ignore what dies getting there.
+2. **Otherwise** — trade value against face damage, with weights the planner
+   sets from both life totals. Break-even trades are declined.
+
+It is a layered search with merged states and a beam: exact on ordinary boards,
+and capped so that a full 7 v 7 board cannot stall the overlay. An earlier
+version walked attackers in one fixed order and missed kills where the minion
+that clears the Taunt came later in the list; `test_core.py` pins that.
 
 Taunt is re-checked *at the moment of each attack*, so killing the last Taunt
 mid-sequence correctly opens the face for attackers that have not swung yet.
 That ordering is why it is a search and not a sum.
 
-It excludes weapons (not tracked yet), so its face damage is a **floor**.
+## Legal moves come from the game
+
+`GameState.DebugPrintOptions()` in Power.log is Hearthstone's own list of what
+may be played or attacked with, the legal targets, and the reason for each
+refusal. `GameState.options` holds it from when it is printed until the next
+change, and while it is there it **overrides** anything we worked out from tags.
+Compared over three recorded games it caught real mistakes: fresh Rush minions
+were shown as unable to attack.
+
+A read can end in the middle of that list, so the parser keeps a block open
+until the next one starts (`PowerLogParser.flush` emits without closing).
+
+## The instant plan (`planner.py`)
+
+Rules that keep it honest:
+
+- **Lethal is only announced when every point is certain**: board, weapon,
+  Charge, and burn whose text `effects.py` fully understands.
+- A targeted card it cannot read is not played for you. It is named under
+  "Judge yourself".
+- Costs are the live `COST` tag, never the printed cost.
+- It replans on every change, so a random result or a draw just gives a new
+  plan. Median 1 ms, worst 67 ms over 121 positions from real games.
+
+## Predicting the opponent (`predict.py`)
+
+Every published list of their class is weighed by how often it is played and
+how well it explains the cards seen so far. Only cards that **started in their
+deck** count (`Entity.original`), so Discovered and created cards cannot mislead
+it. The same weights give each card's chance to be in hand, from the copies
+left, their hidden hand cards and their deck size.
+
+Measured on Standard by hiding a real list and revealing some of its cards
+(the hidden list itself was left out of the data):
+
+| Cards seen | Right deck first | In the top three |
+| --- | --- | --- |
+| 0 | 50% | 83% |
+| 2 | 75% | 90% |
+| 4 | 83% | 96% |
+| 8 | 91% | 98% |
+
+Arena has no decks to guess, so it shows how common each card is there.
+Statistics: [Firestone](https://www.firestoneapp.com/) (`static.zerotoheroes.com`).
+Cached in `data/meta/`, at most one download a day per mode.
 
 ## The simulator (`sim/`)
 
@@ -260,19 +311,23 @@ numbers out of this engine until the effects are real.
 `head_to_head()` in `learn.py` runs this check; the trainer prints it
 automatically whenever the two decks differ.
 
-## Modes
+## When Claude is called
 
-**API mode** (`use_api: true`) — the app calls Claude itself each turn and
-renders the plan. What it was built for.
+`use_claude` in `config.json`:
 
-**Coach mode** (`use_api: false` / `--no-api`) — no API key needed. Every
-material state change rewrites `state/current.txt`; a human or Claude Code reads
-it and writes `state/plan.json`, which the overlay picks up by mtime. Used to
-verify the tracker before spending tokens, and still the best debugging view.
+- **`ask`** (default): only when you press Ask or type a question.
+- **`auto`**: every turn of yours.
+- **`off`**: never. Every change still writes `state/current.txt`, and anything
+  that writes `state/plan.json` drives the step panel ("coach mode").
+
+`claude_via` picks the route: `api` (SDK credentials), `claude_code` (the
+`claude` command with your own login, which counts against your plan's normal
+limits), or `auto`: the API if a credential exists, otherwise `claude_code`.
+Older `use_api` / `auto_advise` settings are still understood.
 
 ## Status
 
-_Last updated: 2026-07-28._
+_Last updated: 2026-12-26._
 
 ### Working, verified against real games
 - [x] Log pipeline: `log.config` install, tailing, rotation, stall detection
@@ -296,7 +351,16 @@ _Last updated: 2026-07-28._
       and greyed rather than passing as final
 - [x] Board card text, Rush vs Charge, aura-granted Taunt
 
+- [x] Weapons, live costs, and the game's own list of legal moves
+- [x] Instant local plan and mulligan advice, no network needed
+- [x] Opponent deck guess, chance per card, hand tracking (turns held, kept,
+      what created it)
+- [x] Overlay redesign; from log line to screen in about 17 ms (median, Linux
+      virtual display, three recorded Arena games)
+
 ### Not done
+- [ ] The planner does not understand Locations, Titans, Choose One, Discover
+      or effects with conditions. It says so rather than guessing.
 - [ ] **In-game hand marks.** The fan geometry is fitted (`hand_card_centres`,
       within 3px at hand sizes 4 and 8) but **not verified against a live
       game** — the one attempt was blocked by another window covering the
@@ -317,9 +381,6 @@ _Last updated: 2026-07-28._
       emits the `(X, y)` arrays it would need.
 - [ ] **Discover and start-of-turn triggers** in the engine. Those two features
       plus four card hooks take the real deck from 70% to 100%.
-- [ ] **Weapons in `gamestate.py`.** Not tracked at all, so `snapshot.py` never
-      shows an equipped weapon and the solver has to treat hero attack as 0.
-      Cost a real heal mid-game: the Axe was equipped and never swung.
 - [ ] Post-game review mode; win-rate tracking per archetype.
 - [ ] Other auras. Only "all enemy minions have Taunt" is handled; anything
       else that grants keywords without setting the tag will read wrong.
@@ -383,17 +444,14 @@ DB and credentials.
 
 `python main.py --replay <Power.log>` parses a saved log and prints final state.
 
-Scratch tests used during the build, worth making real under `tests/`:
+`python -m pytest -q tests` runs everything. `test_ui.py` needs a display (use
+`xvfb-run` on Linux) and is skipped without one.
 
-1. **Parser/state** — synthesise `GameState.DebugPrintPower()` lines covering
-   `CREATE_GAME`, both `Player` entities, heroes with `HERO_ENTITY` tags,
-   `RESOURCES`/`RESOURCES_USED`, a `SHOW_ENTITY` draw out of `DECK`, and a
-   `FULL_ENTITY` generated straight into `HAND` (must *not* count as drawn).
-2. **Deckstring** — hand-encode with varints (1x, 2x and nx branches), decode,
-   assert class/format/size and `remaining()` math.
-3. **Request shape** — stub the client, capture `messages.create` kwargs,
-   assert model, `thinking`, `output_config` and that `cache_control` is on
-   system block 1 but not block 0.
+- `test_core.py`: legal moves, solver order, planner, prediction, downloads.
+- `test_app.py`: log reading, plan freshness, Claude routes, configuration.
+- `test_ui.py`: the overlay. `python tools/preview_ui.py` renders sample states.
+
+Recorded Power.log files contain player names. Never commit one.
 
 ## Conventions
 

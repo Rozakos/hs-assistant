@@ -244,6 +244,10 @@ class Weapon:
     def name(self) -> str:
         return self.card.name if self.card else "Weapon"
 
+    def describe(self) -> str:
+        text = clean_card_text(self.card.text) if self.card else ""
+        return f"{self.name} {self.attack}/{self.durability}" + (f" — {text}" if text else "")
+
 
 REFUSALS = {
     "REQ_ENOUGH_MANA": "not enough mana",

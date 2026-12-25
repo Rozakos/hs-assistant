@@ -1,11 +1,18 @@
 # hs-assistant
 
-An overlay that watches your Hearthstone game, tracks your deck and the
-matchup, and asks Claude for the best play each turn.
+An overlay that watches your Hearthstone game and tells you the best play it can
+find, what deck you are probably facing, and what they may be holding.
 
-It reads the game's own log files — not the screen — so the card names, mana,
-health and board state it works from are exact rather than guessed. It only
-ever suggests; it never sends input to the game.
+It reads the game's own log files, not the screen, so the cards, mana, health
+and legal moves it works from are exact. It only ever suggests; it never sends
+input to the game.
+
+- **Instant plan.** Worked out on your PC within milliseconds of every change,
+  with a big LETHAL banner when a kill is certain.
+- **Opponent.** Likely deck with a percentage, chance per card to be in their
+  hand, how long they have held each card, and everything they have played.
+- **Mulligan.** Keep or toss, from this week's results where there are enough.
+- **Ask Claude** for a second opinion when a turn is hard. Optional.
 
 ## Setup
 
@@ -21,19 +28,21 @@ python main.py --install-logs
 python main.py --check
 ```
 
-For API mode you also need an Anthropic API key:
+Asking Claude is optional. If you use Claude Code on this PC and are logged in,
+it works as it is and counts against your plan's normal limits. To use the API
+instead:
 
 ```powershell
-setx ANTHROPIC_API_KEY "sk-ant-..."   # then reopen the terminal
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
 ```
-
-No key? Run coach mode instead — see below.
 
 ## Running
 
+Double-click `start.bat`, or:
+
 ```powershell
-python main.py            # API mode: Claude writes the plan each turn
-python main.py --no-api   # coach mode: no key needed, no API calls
+python main.py            # instant plan; Claude only when you press Ask
+python main.py --no-api   # never call Claude
 ```
 
 The panel docks itself to the edge of the Hearthstone window and matches its
@@ -42,12 +51,15 @@ to move it, `–` collapses it, `✕` closes it.
 
 Queue for a game and it picks up your deck automatically. What you get:
 
-- **This turn** — the play as numbered steps with card art. Attacks show
-  `minion → target` in red, plays in white, damage arithmetic on the right.
-- **Your deck** — what's left, decrementing as you draw.
-- **Opponent** — the matched archetype, split into *still to come* (threats in
-  red) and *already played* (faded).
-- **Hover any row** for the card's full rules text.
+- **This turn**: numbered steps with card art, in the order to click them.
+- **Opponent**: likely deck, their hand card by card, what may be coming (board
+  clears and burst they can afford next turn are marked in red), and what they
+  have played.
+- **Your deck**: what is left, counting down as you draw.
+- **Hover any row** for the card's full text.
+
+"Judge yourself" names cards the instant plan cannot read. Percentages are
+estimates from public statistics, not knowledge.
 
 The text box takes a specific question — *"do I have lethal?"* — when you want
 something other than the default line.
@@ -65,23 +77,25 @@ using it afterwards as the debug view of exactly what the model was told.
 python main.py --no-api              # coach mode, no API key needed
 python main.py --effort low          # faster suggestions, slightly worse lines
 python main.py --effort xhigh        # slower, best lines
-python main.py --model claude-sonnet-5
+python main.py --model claude-sonnet-5-6
+python main.py --unlimit-logs        # remove Hearthstone's log size cap
 python main.py --refresh-cards       # after a new set releases
 python main.py --import-decks <file> # rebuild archetypes from decklists
 python main.py --replay <Power.log>  # parse a saved log and dump the state
 ```
 
 Anything you set in `config.json` (next to `main.py`) persists. Useful knobs:
-`use_api`, `effort`, `auto_advise`, `min_seconds_between_calls`,
-`overlay_dock` (`left`/`right`/`none`), `capture_calibration`,
-`vision_fallback`.
+`use_claude` (`ask`/`auto`/`off`), `claude_via` (`auto`/`api`/`claude_code`),
+`model`, `effort`, `overlay_dock` (`left`/`right`/`none`), `overlay_opacity`,
+`capture_enabled` (screen recording, off by default), `vision_fallback`.
 
 ## If the overlay freezes mid-game
 
 **Hearthstone stops writing logs once they hit a size cap — silently.** No
 rotation, no error; the feed just ends and the tracker sits on a stale board.
 The status bar turns red and tells you when this happens. The only fix is a
-full Hearthstone restart.
+full Hearthstone restart. `python main.py --unlimit-logs` removes the cap for
+good, as Hearthstone Deck Tracker does.
 
 This project's `log.config` deliberately enables only `Power`, `Decks` and
 `LoadingScreen` for that reason. **Don't add `Zone`** — it's bigger than
@@ -98,26 +112,14 @@ substantially more; it is off by default and you almost certainly don't need it.
 The token counter in the bottom-right of the overlay shows the last request's
 usage, including how much was served from cache.
 
-## Keeping archetype detection current
+## Where the predictions come from
 
-`data/archetypes.json` ships with the 30 Standard archetypes as of 2026-07-17,
-built from HSReplay's own signature cores. That's what powers the *"likely still
-to come"* prediction — the cards an archetype runs that you haven't seen yet.
-
-The meta rotates, so refresh it periodically. Paste decklists (the
-`### Name / # Class: X / <deckstring>` blocks HSReplay and most deck sites
-export) into a file and run:
-
-```powershell
-python main.py --import-decks decks.txt
-```
-
-The importer decodes each deckstring and works out which cards actually
-discriminate between archetypes: a card in exactly one archetype of its class
-scores 2 points, a card in some but not all scores 1, and a card every
-archetype of that class runs is **dropped**. That last rule is the point —
-hand-written lists tend to include staples, which makes every archetype match
-every opponent.
+Deck and card statistics are the public ones from
+[Firestone](https://www.firestoneapp.com/), an open Hearthstone companion app.
+They are downloaded at most once a day and kept in `data/meta/`. Offline, the
+last copy is used. For modes without statistics, the older
+`data/archetypes.json` takes over; `python main.py --import-decks <file>`
+rebuilds that one from pasted decklists.
 
 ## Is this allowed?
 

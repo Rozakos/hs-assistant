@@ -95,6 +95,9 @@ def tag(entity, name, value):
     return line(f"TAG_CHANGE Entity={entity} tag={name} value={value}")
 
 
+GAME_INFO = "D 12:00:00.0000000 GameState.DebugPrintGame() - %s\n"
+
+
 def new_game(turn=1):
     return "".join([
         line("CREATE_GAME"),
@@ -423,14 +426,13 @@ def test_prediction_wiring(paths, monkeypatch):
         opponent_rows=lambda s, m, db: ([("id", "x", 1, "normal", "?")], "head"),
         hand_slots=lambda s: [{"age": 1}],
     ))
-    paths.power.write_text(new_game())
+    paths.power.write_text(new_game() + GAME_INFO % "GameType=GT_ARENA")
     overlay, clock = FakeOverlay(), Clock()
     assistant = app_mod.Assistant(
         Config(hearthstone_dir=str(paths.root), overlay_dock="none"),
         overlay=overlay, card_db=CardDB([]), advisor=FakeAdvisor(),
         meta_store=store, predictor=predictor, clock=clock,
     )
-    assistant.state.game_kind = "arena"
     assistant.state.hero_class = lambda p: "MAGE" if p == 1 else "PRIEST"
     run(assistant, clock, 3)
     assert ensured[0] == ("standard",)

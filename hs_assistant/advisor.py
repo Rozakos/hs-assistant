@@ -22,7 +22,7 @@ from .decks import TrackedDeck
 from .gamestate import GameState
 from . import claude_cli
 from . import plan as plan_mod
-from . import solver
+from . import planner, solver
 from .matchup import Matchup
 
 SYSTEM_PROMPT = """You are a Hearthstone coach watching a live game over the \
@@ -36,10 +36,10 @@ Trust, in this order:
 - Card costs as shown. They include discounts and increases, which may differ
   from the printed cost. Never spend more mana than is available.
 - Your weapon, if one is listed: a hero attack is a step too.
-- SOLVED COMBAT, if present, is exhaustive over minion attacks with Taunt, Rush
-  and Divine Shield. It leaves out weapons, so its face damage is a floor. If it
-  does not say LETHAL, claim lethal only when the spells, weapon or hero power
-  used this turn close the gap, and show the arithmetic in `note`.
+- SOLVED COMBAT, if present, comes from a search over every attack order,
+  weapon included. It leaves out cards in hand and the hero power, so its face
+  damage is a floor. If it does not say LETHAL, claim lethal only when spells or
+  the hero power close the gap, and show the arithmetic in `note`.
 - A local plan, if present, was computed offline. It is your baseline: keep it
   unless card text, the opponent's likely reply or a longer view beats it.
 
@@ -137,20 +137,26 @@ def describe_state(state: GameState, matchup: Matchup) -> str:
             + (f" — {clean_card_text(power.text)}" if power.text else "")
         )
 
-    hand = state.hand(me)
+    weapon = state.weapon(me)
+    if weapon is not None:
+        lines.append(f"Your weapon: {weapon.describe()}")
+
+    hand = state.hand_cards(me)
     lines.append(
-        f"Your hand ({len(hand)}), in left-to-right order. Only position 1 and "
-        f"position {len(hand)} trigger Outcast:"
+        f"Your hand ({len(hand)}), in left-to-right order, with costs as they "
+        f"are now. Only position 1 and position {len(hand)} trigger Outcast:"
     )
-    lines += [
-        f"  {i}. {_card_line(card)}"
-        + (
-            "   <-- OUTCAST POSITION"
-            if card is not None and i in (1, len(hand)) and "Outcast" in (card.text or "")
-            else ""
-        )
-        for i, card in enumerate(hand, start=1)
-    ] or ["  (empty)"]
+    for i, held in enumerate(hand, start=1):
+        line = f"  {i}. {_card_line(held.card)}"
+        if held.card is not None and held.cost != held.card.cost:
+            line += f"   <-- COSTS {held.cost} NOW"
+        if held.card is not None and i in (1, len(hand)) and "Outcast" in (held.card.text or ""):
+            line += "   <-- OUTCAST POSITION"
+        if held.playable is False and held.reason:
+            line += f"   [cannot be played: {held.reason}]"
+        lines.append(line)
+    if not hand:
+        lines.append("  (empty)")
 
     my_board = state.board(me)
     lines.append(f"Your board ({len(my_board)}):")
@@ -194,14 +200,27 @@ def describe_state(state: GameState, matchup: Matchup) -> str:
     if known_hand:
         lines.append("Known to be in their hand: " + ", ".join(c.name for c in known_hand))
 
+    their_weapon = state.weapon(them)
+    if their_weapon is not None:
+        lines.append(f"Opponent weapon: {their_weapon.describe()}")
+    if matchup.guesses:
+        lines.append(
+            "Likely decks, from public statistics: "
+            + ", ".join(f"{name} {percent}%" for name, percent in matchup.guesses)
+        )
+    if matchup.likely:
+        lines.append(
+            "Chance they hold it right now (estimates, not knowledge): "
+            + ", ".join(f"{e.card.name} {round(e.chance * 100)}%" for e in matchup.likely)
+        )
     if matchup.matched_cards:
         lines.append("Archetype matched on: " + ", ".join(matchup.matched_cards))
-    if matchup.unseen:
+    if matchup.unseen and not matchup.likely:
         lines.append(
             "LIKELY STILL TO COME (archetype cards not yet seen): "
             + ", ".join(matchup.unseen)
         )
-    if matchup.threats:
+    if matchup.threats and not matchup.likely:
         lines.append("Biggest threats in this archetype: " + ", ".join(matchup.threats))
 
     my_fatigue = state.fatigue(me)
@@ -210,6 +229,11 @@ def describe_state(state: GameState, matchup: Matchup) -> str:
 
     if not state.in_mulligan and state.is_local_turn():
         lines += ["", describe_attacks(state)]
+        baseline = planner.quick_plan(state, matchup)
+        if baseline is not None:
+            lines += ["", "LOCAL PLAN (computed offline, cannot read every card):", f"  {baseline.summary}"]
+            lines += [f"  {i}. {s.label()}" + (f" ({s.note})" if s.note else "")
+                      for i, s in enumerate(baseline.steps, start=1)]
 
     return "\n".join(lines)
 
@@ -217,15 +241,15 @@ def describe_state(state: GameState, matchup: Matchup) -> str:
 def describe_attacks(state: GameState) -> str:
     """The solver's verdict on this turn's combat.
 
-    This is enumerated, not reasoned about: every legal assignment of attackers
-    to targets is searched with Taunt, Rush and Divine Shield enforced. It is
+    This is searched, not reasoned about: attack orders are tried with Taunt,
+    Rush, Divine Shield and the weapon enforced. It is
     here because the expensive mistakes in this project were all arithmetic --
     a lethal called through five aura-granted Taunts, Rush minions pointed at
     the face. Those are not judgement calls and should not be left to one.
     """
     verdict = solver.solve_state(state)
 
-    header = "SOLVED COMBAT (exact enumeration; weapons not modelled, so this is a FLOOR):"
+    header = "SOLVED COMBAT (attacks only, weapon included; cards in hand can add to it):"
     if not verdict.swings:
         return header + "\n  No attack is worth making this turn."
 

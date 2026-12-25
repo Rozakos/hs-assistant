@@ -57,9 +57,14 @@ class InGameOverlay:
 
     def __init__(self, parent: tk.Misc):
         self.window = tk.Toplevel(parent)
+        self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
-        self.window.attributes("-transparentcolor", CHROMA)
+        try:
+            self.window.attributes("-transparentcolor", CHROMA)
+        except tk.TclError:  # not Windows: an opaque sheet would hide the game
+            self.window.destroy()
+            raise
         self.window.configure(bg=CHROMA)
 
         self.canvas = tk.Canvas(

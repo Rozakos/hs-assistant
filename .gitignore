@@ -1,6 +1,7 @@
 # Regenerable caches, re-downloaded on demand
 data/cards.json
 data/tiles/
+data/meta/
 
 # Screen capture output
 captures/
