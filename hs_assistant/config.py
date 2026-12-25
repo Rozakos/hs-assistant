@@ -50,6 +50,10 @@ def _find_hearthstone_install() -> Path | None:
     return None
 
 
+USE_CLAUDE = ("off", "ask", "auto")
+CLAUDE_VIA = ("auto", "api", "claude_code")
+
+
 @dataclass
 class Config:
     # --- paths -------------------------------------------------------------
@@ -57,30 +61,30 @@ class Config:
     """Install directory. Its Logs/ subfolder is where Power.log appears."""
 
     # --- Claude ------------------------------------------------------------
-    model: str = "claude-opus-5"
-    effort: str = "medium"
+    use_claude: str = "ask"
+    """off | ask | auto. off = never call Claude (coach mode: read
+    state/current.txt yourself). ask = only when you press Ask. auto = each of
+    your turns. The instant local plan is shown in every mode."""
+    claude_via: str = "auto"
+    """auto | api | claude_code. auto = the API if a credential is found,
+    otherwise the `claude` command with your own Claude Code login."""
+    model: str = "claude-opus-5-6"
+    effort: str = "low"
     """low | medium | high | xhigh | max. Higher = better lines, more latency."""
-    max_tokens: int = 2000
+    max_tokens: int = 16000
     request_timeout: float = 60.0
 
     # --- behaviour ---------------------------------------------------------
-    use_api: bool = True
-    """False = coach mode: write the game state to state/current.txt instead of
-    calling the API, so a human (or Claude Code) can read it and call the play.
-    Used to verify the tracker before spending tokens."""
-
-    auto_advise: bool = True
-    """Ask Claude automatically at the start of each of your turns."""
     min_seconds_between_calls: float = 8.0
-    """Rate limit so a burst of log events can't spam the API."""
+    """Rate limit so a burst of log events can't spam Claude."""
 
     # --- screen capture ----------------------------------------------------
-    capture_enabled: bool = True
+    capture_enabled: bool = False
     capture_interval: float = 5.0
     """Seconds between frames while a game is in progress."""
     capture_keep_frames: int = 400
     """Ring buffer size per session; oldest frames are deleted beyond this."""
-    capture_calibration: bool = True
+    capture_calibration: bool = False
     """Save one clean frame at the start of each of your turns, for working out
     in-game arrow coordinates."""
 
@@ -97,6 +101,12 @@ class Config:
     window and match its height, so it sits where you are already looking."""
 
     def __post_init__(self) -> None:
+        self.load_error = ""
+        """Set when config.json could not be read; defaults are used then."""
+        if self.use_claude not in USE_CLAUDE:
+            self.use_claude = "ask"
+        if self.claude_via not in CLAUDE_VIA:
+            self.claude_via = "auto"
         if not self.hearthstone_dir:
             found = _find_hearthstone_install()
             self.hearthstone_dir = str(found) if found else ""
@@ -113,9 +123,22 @@ class Config:
     @classmethod
     def load(cls) -> "Config":
         data: dict = {}
+        error = ""
         if CONFIG_PATH.exists():
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            try:
+                data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+                if not isinstance(data, dict):
+                    data, error = {}, "config.json is not a JSON object"
+            except (OSError, ValueError) as exc:
+                error = f"config.json could not be read: {exc}"
+        # Older files said use_api / auto_advise instead of use_claude.
+        if "use_claude" not in data:
+            if data.get("use_api") is False:
+                data["use_claude"] = "off"
+            elif data.get("auto_advise") is True:
+                data["use_claude"] = "auto"
         cfg = cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        cfg.load_error = error
 
         if os.environ.get("HS_ASSISTANT_MODEL"):
             cfg.model = os.environ["HS_ASSISTANT_MODEL"]
