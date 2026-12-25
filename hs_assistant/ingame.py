@@ -21,14 +21,14 @@ from __future__ import annotations
 import ctypes
 import tkinter as tk
 
-from . import geometry
+from . import geometry, theme
 from .capture import find_hearthstone_window
 
 # Any colour that never appears in what we draw. Pure magenta is conventional.
 CHROMA = "#ff00ff"
 
-GOOD = "#3ddc84"
-BAD = "#ff5555"
+GOOD = theme.GOOD
+BAD = theme.BAD
 SHADOW = "#00110a"
 
 GWL_EXSTYLE = -20
@@ -70,6 +70,8 @@ class InGameOverlay:
         self._region: dict | None = None
         self._visible = False
         self._styled = False
+        self._shown: tuple | None = None
+        """What is on the canvas now; redrawing it every tick would flicker."""
         self.window.withdraw()
 
     # -- window plumbing ---------------------------------------------------
@@ -101,7 +103,25 @@ class InGameOverlay:
         if self._visible:
             self.window.withdraw()
             self._visible = False
+        if self._shown is not None:
+            self.canvas.delete("all")
+            self._shown = None
+
+    def _begin(self, *what) -> bool:
+        """Clear for a new picture. False if exactly this is already showing."""
+        shown = (*what, self._region["width"], self._region["height"])
+        if self._visible and shown == self._shown:
+            return False
+        self._ensure_styles()
         self.canvas.delete("all")
+        self._shown = shown
+        return True
+
+    def _reveal(self) -> None:
+        if not self._visible:
+            self.window.deiconify()
+            self.window.attributes("-topmost", True)
+            self._visible = True
 
     # -- drawing -----------------------------------------------------------
 
@@ -116,9 +136,10 @@ class InGameOverlay:
             cx - radius, cy - radius, cx + radius, cy + radius,
             outline=colour, width=5,
         )
-        self.canvas.create_text(
-            cx, cy, text=label, fill=colour, font=("Segoe UI Black", max(14, radius)),
-        )
+        # The glyph gets its own drop shadow: card art behind it can be bright.
+        font = ("Segoe UI Black", max(14, radius))
+        self.canvas.create_text(cx + 3, cy + 3, text=label, fill=SHADOW, font=font)
+        self.canvas.create_text(cx, cy, text=label, fill=colour, font=font)
 
     def show_mulligan(self, verdicts: list[bool]) -> None:
         """Mark each offered card: True = keep (green ✓), False = toss (red ✕).
@@ -129,8 +150,8 @@ class InGameOverlay:
             self.hide()
             return
 
-        self._ensure_styles()
-        self.canvas.delete("all")
+        if not self._begin("mulligan", tuple(verdicts)):
+            return
 
         width = self._region["width"]
         height = self._region["height"]
@@ -143,11 +164,7 @@ class InGameOverlay:
                 GOOD if keep else BAD,
                 "✓" if keep else "✕",
             )
-
-        if not self._visible:
-            self.window.deiconify()
-            self.window.attributes("-topmost", True)
-            self._visible = True
+        self._reveal()
 
     def show_hand_marks(self, marks: dict[int, tuple[str, str]]) -> None:
         """Mark cards in hand by index: {0: ("play", "1"), 3: ("hold", "")}.
@@ -158,8 +175,8 @@ class InGameOverlay:
             self.hide()
             return
 
-        self._ensure_styles()
-        self.canvas.delete("all")
+        if not self._begin("hand", tuple(sorted(marks.items()))):
+            return
 
         width = self._region["width"]
         height = self._region["height"]
@@ -173,11 +190,7 @@ class InGameOverlay:
             cx, cy = spots[index]
             colour = {"play": GOOD, "hold": BAD}.get(kind, GOOD)
             self._ring(cx, cy, radius, colour, label or ("✓" if kind == "play" else "✕"))
-
-        if not self._visible:
-            self.window.deiconify()
-            self.window.attributes("-topmost", True)
-            self._visible = True
+        self._reveal()
 
     def show_hand_grid(self, count: int) -> None:
         """Numbered rings at the computed hand positions, for calibration."""
@@ -191,8 +204,8 @@ class InGameOverlay:
         """
         if not self._follow_game():
             return
-        self._ensure_styles()
-        self.canvas.delete("all")
+        if not self._begin("debug"):
+            return
 
         width = self._region["width"]
         height = self._region["height"]
@@ -203,7 +216,4 @@ class InGameOverlay:
                 geometry.mulligan_card_centres(count, width, height), start=1
             ):
                 self._ring(cx, cy, radius, colour, str(index))
-
-        if not self._visible:
-            self.window.deiconify()
-            self._visible = True
+        self._reveal()
