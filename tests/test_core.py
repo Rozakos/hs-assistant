@@ -1,7 +1,9 @@
 """Legal moves, prediction and the instant planner, on small made-up games."""
 
+import itertools
 import random
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -30,6 +32,14 @@ CARDS = CardDB([
     card(9, "Riddle", "SPELL", 1, text="Do something odd to a minion."),
     card(10, "The Coin", "SPELL", 0, text="Gain 1 Mana Crystal this turn only."),
     card(13, "Axe", "WEAPON", 3, attack=3, health=2),
+    card(14, "Belch", cost=5, attack=3, health=5, text="<b>Taunt</b> <b>Deathrattle:</b> Summon a 1/2 Slime with <b>Taunt</b>.", mechanics=["TAUNT", "DEATHRATTLE"]),
+    card(15, "Loot", cost=2, attack=2, health=1, text="<b>Deathrattle:</b> Draw a card.", mechanics=["DEATHRATTLE"]),
+    card(16, "Yak", cost=9, attack=10, health=10, text="<b>Charge</b> Can't attack heroes.", mechanics=["CHARGE"]),
+    card(21, "Plague", cost=6, attack=8, health=8, text="<b>Charge</b>. Instead of damaging heroes, this shuffles Blights into their deck.", mechanics=["CHARGE"]),
+    card(17, "Accuser", cost=5, attack=5, health=5, text="<b>Infuse (5):</b> Gain \"<b>Battlecry:</b> Deal 5 damage.\""),
+    card(18, "Seed", "SPELL", 1, text="<b>Questline:</b> Take 12 damage on your turns. <b>Reward:</b> <b>Lifesteal</b>. Deal $3 damage to the enemy hero."),
+    card(19, "Steady Shot", "HERO_POWER", 2, text="<b>Hero Power</b> Deal $2 damage to the enemy hero."),
+    card(20, "Twin Blade", "WEAPON", 3, attack=3, health=2, text="<b>Windfury</b>", mechanics=["WINDFURY"]),
     card(11, "Filler A"), card(12, "Filler B"),
 ])
 
@@ -182,6 +192,160 @@ def test_a_charge_minion_counts_and_real_costs_are_used():
     game.hand(30, 7, 1, ATK=3, HEALTH=1, CHARGE=1)  # printed cost 3, now 1
     plan = planner.quick_plan(game.start())
     assert plan.lethal and plan.mana_spent == 1
+
+
+# Positions where a kill adds up on paper and is not one.
+
+
+def test_no_kill_through_a_taunt_that_heals_or_leaves_another():
+    for number, attack, health, tags in ((6, 3, 3, {"LIFESTEAL": 1}), (14, 3, 5, {"DEATHRATTLE": 1})):
+        game = Game(enemy_hp=5)
+        game.minion(10, 1, 5, 3 if number == 6 else 5, 3)
+        game.minion(11, 1, 5, 5, 5)
+        game.minion(20, 2, number, attack, health, TAUNT=1, **tags)
+        plan = planner.quick_plan(game.start())
+        assert not plan.lethal, number
+
+
+def test_a_harmless_deathrattle_does_not_hide_the_kill():
+    game = Game(enemy_hp=5)
+    game.minion(10, 1, 5, 5, 5)
+    game.minion(11, 1, 5, 5, 5)
+    game.minion(20, 2, 15, 2, 1, TAUNT=1, DEATHRATTLE=1)
+    assert planner.quick_plan(game.start()).lethal
+
+
+def test_our_hero_never_swings_into_its_own_death():
+    game = Game(enemy_hp=4, my_hp=2)
+    game.tag(4, "ATK", 5)
+    game.minion(10, 1, 5, 4, 5)
+    game.minion(20, 2, 5, 5, 5, TAUNT=1)
+    plan = planner.quick_plan(game.start())
+    assert not plan.lethal and ("attack", "Your hero", "Yeti") not in steps(plan)
+
+
+@pytest.mark.parametrize("number,extra", [(16, {"CHARGE": 1}), (21, {"CHARGE": 1}), (17, {}), (18, {})])
+def test_cards_that_only_look_like_damage(number, extra):
+    game = Game(enemy_hp=3)
+    entry = CARDS.by_card_id(f"T_{number}")
+    game.hand(30, number, entry.cost, ATK=entry.attack or 0, HEALTH=entry.health or 0, **extra)
+    assert not planner.quick_plan(game.start()).lethal
+
+
+def test_a_new_weapon_does_not_thaw_the_hero():
+    game = Game(enemy_hp=3)
+    game.tag(4, "FROZEN", 1)
+    game.hand(30, 13, 3, ATK=3, HEALTH=2)
+    assert not planner.quick_plan(game.start()).lethal
+
+
+def test_a_secret_turns_a_kill_into_a_maybe():
+    game = Game(enemy_hp=3)
+    game.hand(30, 3, 2)
+    game.entity(50, 2, 0, "SECRET", CARDTYPE="SPELL")
+    plan = planner.quick_plan(game.start())
+    assert not plan.lethal and "their secret" in plan.summary
+    assert steps(plan) == [("play", "Bolt", "face")]
+
+
+def test_windfury_counts_for_the_hero_while_the_weapon_lasts():
+    game = Game(enemy_hp=8)
+    game.tag(4, "ATK", 5)
+    game.tag(4, "WINDFURY", 1)
+    assert planner.quick_plan(game.start()).lethal
+    game = Game(enemy_hp=6)
+    game.hand(30, 20, 3, ATK=3, HEALTH=2)
+    assert planner.quick_plan(game.start()).lethal
+    game = Game(enemy_hp=6)
+    game.hand(30, 20, 3, ATK=3, HEALTH=1)
+    assert not planner.quick_plan(game.start()).lethal
+
+
+def test_the_coin_can_pay_for_the_hero_power():
+    game = Game(mana=1, enemy_hp=2)
+    game.hand(30, 10, 0)
+    game.entity(31, 1, 19, "PLAY", CARDTYPE="HERO_POWER", COST=2)
+    plan = planner.quick_plan(game.start())
+    assert plan.lethal and [s.card for s in plan.steps] == ["The Coin", "Steady Shot"]
+
+
+def _replay(attackers, defenders, swings):
+    """Face damage of a list of swings under the plain rules, or None if illegal."""
+    mine = {a.ident: dict(hp=a.health, sh=a.divine_shield, left=a.swings, a=a) for a in attackers}
+    theirs = {d.ident: dict(hp=d.health, sh=d.divine_shield, rb=d.reborn, d=d) for d in defenders}
+    face = 0
+    for swing in swings:
+        me = mine[swing.attacker_id]
+        a = me["a"]
+        if me["hp"] <= 0 or me["left"] <= 0:
+            return None
+        me["left"] -= 1
+        walls = [i for i, t in theirs.items() if t["hp"] > 0 and t["d"].taunt]
+        if swing.target_id == FACE_ID:
+            if walls or not a.can_attack_face:
+                return None
+            face += a.attack
+            continue
+        it = theirs[swing.target_id]
+        d = it["d"]
+        if it["hp"] <= 0 or (walls and swing.target_id not in walls):
+            return None
+        if it["sh"]:
+            it["sh"] = False
+        else:
+            it["hp"] = 0 if a.poisonous else it["hp"] - a.attack
+            if it["hp"] <= 0 and it["rb"]:
+                it["hp"], it["rb"] = 1, False
+        if d.attack > 0:
+            if me["sh"]:
+                me["sh"] = False
+            else:
+                me["hp"] = 0 if d.poisonous and not a.is_hero else me["hp"] - d.attack
+                face -= d.attack if d.lifesteal else 0
+                if a.is_hero and me["hp"] <= 0:
+                    return None
+    return face
+
+
+def test_every_kill_found_holds_up_and_small_ones_are_not_missed():
+    rng = random.Random(11)
+    kills = 0
+    for _ in range(1500):
+        attackers = [
+            Attacker(f"a{i}", rng.randint(1, 5), rng.random() < 0.9, rng.randint(1, 5), rng.random() < 0.2,
+                     rng.choice([1, 1, 1, 2]), rng.random() < 0.1, ident=i + 1)
+            for i in range(rng.randint(1, 3))
+        ]
+        if rng.random() < 0.3:
+            attackers[0] = replace(attackers[0], is_hero=True, poisonous=False)
+        defenders = [
+            Defender(f"d{i}", rng.randint(0, 5), rng.randint(1, 5), rng.random() < 0.7, rng.random() < 0.2,
+                     rng.random() < 0.1, rng.random() < 0.15, i + 20, rng.random() < 0.2)
+            for i in range(rng.randint(0, 2))
+        ]
+        goal = rng.randint(1, 12)
+        result = solve_attacks(attackers, defenders, goal)
+        if result.lethal:
+            kills += 1
+            assert _replay(attackers, defenders, result.swings) >= goal
+            continue
+        # Exhaustive: every order of every choice of targets.
+        moves = [a.ident for a in attackers for _ in range(a.swings)]
+        targets = [FACE_ID] + [d.ident for d in defenders]
+        if len(moves) > 4:
+            continue
+        for order in set(itertools.permutations(moves)):
+            for picks in itertools.product(targets, repeat=len(order)):
+                for length in range(1, len(order) + 1):
+                    line = [_S(a, t) for a, t in zip(order[:length], picks)]
+                    face = _replay(attackers, defenders, line)
+                    assert face is None or face < goal, (attackers, defenders, goal, line)
+    assert kills > 200
+
+
+class _S:
+    def __init__(self, attacker_id, target_id):
+        self.attacker_id, self.target_id = attacker_id, target_id
 
 
 def test_an_unreadable_targeted_card_is_left_to_the_player():

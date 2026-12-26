@@ -179,6 +179,12 @@ Rules that keep it honest:
 
 - **Lethal is only announced when every point is certain**: board, weapon,
   Charge, and burn whose text `effects.py` fully understands.
+- What could spoil a kill counts against it: healing from Lifesteal Taunts, any
+  Deathrattle on a Taunt that is not plainly harmless (`solver.risky_death`),
+  Charge minions that spare heroes, a frozen hero. With a secret or a guarding
+  minion in play it says "enough damage to win, unless ..." instead of LETHAL.
+  `test_core.py` replays every kill found on random boards under plain rules
+  and searches small boards exhaustively for missed ones.
 - A targeted card it cannot read is not played for you. It is named under
   "Judge yourself".
 - Costs are the live `COST` tag, never the printed cost.

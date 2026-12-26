@@ -256,6 +256,8 @@ def describe_attacks(state: GameState) -> str:
     lines = [header]
     if verdict.lethal:
         lines.append(f"  *** LETHAL ON BOARD -- {verdict.face_damage} damage to face ***")
+        if state.secrets(state.opponent_player_id):
+            lines.append("  Their secret could still stop it.")
     for swing in verdict.swings:
         note = f"  ({swing.note})" if swing.note else ""
         lines.append(f"  - {swing.attacker} -> {swing.target}{note}")

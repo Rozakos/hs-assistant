@@ -20,8 +20,10 @@ caller as `burst_damage`.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 
+from .cards import Card, clean_card_text
 from .gamestate import BoardMinion, GameState
 
 FACE = "face"
@@ -87,6 +89,10 @@ class Defender:
     poisonous: bool = False
     reborn: bool = False
     ident: int = 0
+    lifesteal: bool = False
+    """Hits back and heals its hero for it."""
+    risky: bool = False
+    """Its death may do something that gets in the way, such as leave a Taunt."""
 
     @property
     def alive(self) -> bool:
@@ -166,8 +172,13 @@ def _search(
     trade_weight: float,
     hero_cost: float = 0.5,
     beam: int = BEAM,
+    certain: bool = False,
 ) -> tuple[int, int, tuple[Swing, ...]]:
-    """Best (face damage, trade score, swings) for the given weights."""
+    """Best (face damage, trade score, swings) for the given weights.
+
+    Face damage is net of what lifesteal defenders heal back. With `certain`,
+    nothing risky is killed, so the result holds whatever Deathrattles do.
+    """
     # State -> (score, face, trade, swings). Two routes to the same position
     # keep only the better one, which is what makes trying every order cheap.
     layer = {(attackers, defenders): (0.0, 0, 0.0, ())}
@@ -199,7 +210,20 @@ def _search(
                 for j, defender in enumerate(theirs):
                     if not defender.alive or (walled and not defender.taunt):
                         continue
+                    if (
+                        attacker.is_hero and not attacker.divine_shield
+                        and defender.attack >= attacker.health
+                    ):
+                        continue  # our hero would die swinging
                     after = defender.hit(attacker.attack, attacker.poisonous)
+                    if certain and defender.risky and (
+                        not after.alive or after.reborn != defender.reborn
+                    ):
+                        continue
+                    healed = (
+                        defender.attack if defender.lifesteal and not attacker.divine_shield else 0
+                    )
+                    left = face - max(0, healed)
                     survives = attacker.is_hero or (
                         attacker.survives(defender.attack)
                         and not (defender.poisonous and defender.attack > 0
@@ -219,7 +243,7 @@ def _search(
                     moved = mine[:i] + (attacker.after(defender.attack, defender.poisonous),) + mine[i + 1:]
                     board = theirs[:j] + (after,) + theirs[j + 1:]
                     entry = (
-                        face_weight * face + trade_weight * gained, face, gained,
+                        face_weight * left + trade_weight * gained, left, gained,
                         swings + (Swing(attacker.name, defender.name,
                                         _swing_note(attacker, defender, after, survives),
                                         attacker.ident, defender.ident),),
@@ -254,7 +278,7 @@ def _promise(item: tuple, face_weight: float) -> float:
 def lethal_attacks(
     attackers: list[Attacker], defenders: list[Defender], enemy_health: int
 ) -> Result | None:
-    """The attacks that kill the hero, or None. Cheap: only Taunts matter."""
+    """The attacks that surely kill the hero, or None. Only Taunts matter."""
     attackers = tuple(a for a in attackers if a.useful)
     reach = sum(a.attack * a.swings for a in attackers if a.can_attack_face)
     if reach < enemy_health:
@@ -262,7 +286,7 @@ def lethal_attacks(
     walls = tuple(d for d in defenders if d.alive and d.taunt)
     # Big minions first gives the plainest order when several work.
     ordered = tuple(sorted(attackers, key=lambda a: a.attack, reverse=True))
-    face, trade, swings = _search(ordered, walls, face_weight=1, trade_weight=0)
+    face, trade, swings = _search(ordered, walls, face_weight=1, trade_weight=0, certain=True)
     if face < enemy_health:
         return None
     return Result(face_damage=face, swings=swings, lethal=True, trade_score=trade)
@@ -300,11 +324,18 @@ def solve_attacks(
     return Result(face_damage=face, swings=swings, lethal=False, trade_score=trade)
 
 
+def spares_heroes(card: Card | None) -> bool:
+    """Printed as unable to hurt a hero, whatever its keywords say."""
+    text = clean_card_text(card.text) if card and card.text else ""
+    # "It can't attack heroes" is about another minion.
+    return bool(re.search(r"(?<!It )can't attack heroes|instead of damaging heroes", text, re.I))
+
+
 def to_attacker(minion: BoardMinion) -> Attacker:
     return Attacker(
         name=minion.card.name if minion.card else (minion.card_id or "minion"),
         attack=minion.attack,
-        can_attack_face=minion.can_attack_face,
+        can_attack_face=minion.can_attack_face and not spares_heroes(minion.card),
         health=minion.health,
         divine_shield=minion.divine_shield or minion.immune,
         swings=minion.attacks_left,
@@ -312,6 +343,19 @@ def to_attacker(minion: BoardMinion) -> Attacker:
         lifesteal=minion.lifesteal,
         ident=minion.entity_id,
     )
+
+
+_HARMLESS = re.compile(r"^(draw|add|shuffle|discover|get)\b[^.]*\.?$", re.I)
+
+
+def risky_death(minion: BoardMinion) -> bool:
+    """Could this minion's death spoil a kill? Yes, unless its text says not."""
+    if not minion.deathrattle:
+        return False
+    text = clean_card_text(minion.card.text) if minion.card and minion.card.text else ""
+    match = re.search(r"Deathrattle:\s*(.*)", text, re.I | re.S)
+    # No printed text means another card gave it one.
+    return match is None or not _HARMLESS.match(match[1].strip())
 
 
 def to_defender(minion: BoardMinion) -> Defender:
@@ -324,6 +368,8 @@ def to_defender(minion: BoardMinion) -> Defender:
         poisonous=minion.poisonous,
         reborn=minion.reborn,
         ident=minion.entity_id,
+        lifesteal=minion.lifesteal,
+        risky=risky_death(minion),
     )
 
 
@@ -338,6 +384,7 @@ def combatants(state: GameState, hero_attack: int | None = None) -> tuple[list[A
         health, armor = state.hero_health(me)
         attackers.append(
             Attacker("Your hero", hero_attack, True, health=max(1, health + armor),
+                     divine_shield=state.hero_immune(me), swings=state.hero_swings(me),
                      is_hero=True, ident=hero.entity_id if hero else 0)
         )
     # Asleep, stealthed and immune minions cannot be attacked and their Taunt

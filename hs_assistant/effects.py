@@ -9,7 +9,7 @@ unsure, so the planner never counts it towards a kill.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 from .cards import Card, clean_card_text
@@ -97,6 +97,13 @@ def _read(card_type: str, text: str) -> Reading:
     text = clean_card_text(text).replace("\u00a0", " ")
     if not text:
         return Reading()
+    # A quoted text or a Reward belongs to a later moment, not to this play.
+    now = re.sub(r"\bReward:.*|[\"\u201c].*?[\"\u201d]", "", text, flags=re.I | re.S)
+    if now != text:
+        return replace(_read(card_type, now), complete=False)
+
+    if card_type == "HERO_POWER":
+        text = re.sub(r"^Hero Power\s*", "", text, flags=re.I)
 
     if card_type in ("MINION", "WEAPON", "HERO"):
         # Only the Battlecry happens now; everything else is on the body.

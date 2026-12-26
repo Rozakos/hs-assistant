@@ -11,6 +11,7 @@ guessing, and Claude can be asked for a second opinion.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, replace
 from itertools import product
@@ -22,6 +23,7 @@ from .matchup import Matchup
 from .plan import Plan, Step
 from .solver import (
     FACE_ID, Attacker, Defender, Result, combatants, lethal_attacks, solve_attacks,
+    spares_heroes,
 )
 
 BUDGET = 0.06
@@ -64,6 +66,17 @@ class Line:
     combat: Result
     score: float
     lethal: bool = False
+    doubt: str = ""
+    """What could still stop a kill that adds up."""
+
+
+# Enemy minions that may shield, heal or wall their hero in reply.
+_GUARD = re.compile(
+    r"your hero (is|can|takes?)|can't take|only take|prevent|"
+    r"(whenever|after)[^.]*(damage|attack|dies|heal)[^.]*"
+    r"\b(armor|restore|summon|immune|your hero|health)\b",
+    re.I,
+)
 
 
 class _Table:
@@ -87,7 +100,15 @@ class _Table:
         self.spell_power = state.spell_power(me)
         hero = state.hero(me)
         self.hero_id = hero.entity_id if hero else 0
-        self.hero_swung = hero is not None and hero.int_tag("NUM_ATTACKS_THIS_TURN") > 0
+        # A new weapon gives no attack to a frozen hero or one that has swung.
+        self.hero_done = hero is not None and (
+            hero.int_tag("NUM_ATTACKS_THIS_TURN") > 0 or hero.int_tag("FROZEN") > 0
+        )
+        self.my_immune = state.hero_immune(me)
+        guards = [m.card.name for m in self.enemy_board
+                  if m.card and _GUARD.search(clean_card_text(m.card.text or ""))]
+        secret = bool(state.secrets(them))
+        self.doubt = "their secret" if secret else guards[0] if guards else ""
         weapon = state.weapon(me)
         self.weapon_attack = weapon.attack if weapon else 0
         # What hits us next turn if nothing changes, minion by minion.
@@ -103,6 +124,15 @@ class _Table:
 
 
 # -- applying cards -----------------------------------------------------------
+
+
+def _may_go_face(play: Play) -> bool:
+    return play.hand.charge and not spares_heroes(play.hand.card)
+
+
+def _weapon_swings(play: Play) -> int:
+    windfury = play.hand.card is not None and "WINDFURY" in play.hand.card.mechanics
+    return min(2, max(1, play.hand.health)) if windfury else 1
 
 
 def _hit(defenders: list[Defender], ident: int, amount: int, destroy: bool = False) -> list[Defender]:
@@ -156,15 +186,16 @@ def _apply(table: _Table, plays: tuple[Play, ...], targets: dict[int, int]):
                         ]
         if play.kind == "MINION" and (play.hand.charge or play.hand.rush):
             attackers.append(
-                Attacker(play.name, play.hand.attack, play.hand.charge and not table.immune,
+                Attacker(play.name, play.hand.attack, _may_go_face(play) and not table.immune,
                          health=max(1, play.hand.health), ident=play.hand.entity_id)
             )
-        if play.kind == "WEAPON" and not table.hero_swung:
+        if play.kind == "WEAPON" and not table.hero_done:
             rest = [a for a in attackers if not a.is_hero]
             bonus = sum(a.attack for a in attackers if a.is_hero) - table.weapon_attack
             attackers = rest + [
                 Attacker("Your hero", play.hand.attack + max(0, bonus), not table.immune,
                          health=max(1, table.my_health + table.my_armor), is_hero=True,
+                         divine_shield=table.my_immune, swings=_weapon_swings(play),
                          ident=table.hero_id)
             ]
     return attackers, [d for d in defenders if d.alive], burn, armor, heal, draws
@@ -328,14 +359,14 @@ def _collect(table: _Table) -> tuple[list[Play], Play | None, list[str]]:
         plays.append(play)
 
     power, cost, used = table.state.hero_power(table.state.local_player_id)
-    if power is not None and not used and cost <= table.mana:
+    if power is not None and not used and cost <= table.mana + (1 if coin else 0):
         entity_id = 0
         option = None
         for entity in table.state._entities_in("PLAY", table.state.local_player_id):
             if entity.card_type == "HERO_POWER":
                 entity_id = entity.entity_id
                 option = (table.state.options or {}).get(entity_id)
-        if option is None or option.ok:
+        if option is None or option.ok or option.error == "REQ_ENOUGH_MANA":
             hand = HandCard(entity_id, power, cost, 0, 0, 99,
                             targets=tuple(option.targets) if option else ())
             plays.append(Play(hand, effects.read(power), "HERO_POWER"))
@@ -368,10 +399,10 @@ def _reach(table: _Table, play: Play) -> int:
         table.damage(e, play) for e in play.reading.effects
         if e.kind == "damage" and e.scope in (effects.ANY, effects.ENEMY_HERO, effects.ALL_ENEMIES)
     )
-    if play.kind == "MINION" and play.hand.charge:
+    if play.kind == "MINION" and _may_go_face(play):
         damage += play.hand.attack
-    if play.kind == "WEAPON" and not table.hero_swung:
-        damage += play.hand.attack
+    if play.kind == "WEAPON" and not table.hero_done:
+        damage += play.hand.attack * _weapon_swings(play)
     return damage
 
 
@@ -390,6 +421,7 @@ def _find_lethal(table: _Table, plays: list[Play], coin: Play | None, deadline: 
     ]
     if board + sum(_reach(table, p) for p in useful) < table.enemy_hp:
         return None
+    reborn = {d.ident for d in table.defenders if d.reborn}
     lines = sorted(_subsets(useful, table.mana, table.room, coin), key=lambda x: (len(x[0]), x[1]))
     for chosen, _cost in lines:
         if board + sum(_reach(table, p) for p in chosen) < table.enemy_hp:
@@ -401,11 +433,14 @@ def _find_lethal(table: _Table, plays: list[Play], coin: Play | None, deadline: 
         for combo in product(*options):
             targets = dict(zip(ids, combo))
             attackers, defenders, burn, *_ = _apply(table, chosen, targets)
+            left = {d.ident for d in defenders if d.reborn or d.ident not in reborn}
+            if any(d.risky and d.ident not in left for d in table.defenders):
+                continue  # a card would set off a Deathrattle we cannot vouch for
             if burn >= table.enemy_hp:
-                return Line(chosen, targets, Result(0, ()), 999.0, True)
+                return Line(chosen, targets, Result(0, ()), 999.0, not table.doubt, table.doubt)
             combat = lethal_attacks(attackers, defenders, table.enemy_hp - burn)
             if combat is not None:
-                return Line(chosen, targets, combat, 999.0, True)
+                return Line(chosen, targets, combat, 999.0, not table.doubt, table.doubt)
     return None
 
 
@@ -511,19 +546,21 @@ def _write(table: _Table, line: Line, unsure: list[str], matchup: Matchup | None
 
     if line.lethal:
         summary = "LETHAL: kill them this turn"
+    elif line.doubt:
+        summary = f"Enough damage to win, unless {line.doubt} stops it"
     elif not steps:
         steps = [Step("end_turn", note="hold your cards")]
         summary = "Nothing here I am sure of" if unsure else "Nothing worth doing, end the turn"
     else:
         available = table.mana + any(p.coin for p in line.plays)
         parts = [f"use {spent} of {available} mana"] if available else []
-        if face:
+        if face > 0:
             parts.append(f"{face} to face")
         kills = sum("kills it" in s.note for s in line.combat.swings)
         if kills:
             parts.append(f"{kills} trade" + ("s" if kills > 1 else ""))
         summary = ", ".join(parts).capitalize() or "Small turn"
-    if unsure and not line.lethal:
+    if unsure and not line.lethal and not line.doubt:
         summary += ". Judge yourself: " + ", ".join(dict.fromkeys(unsure[:3]))
 
     watch = []

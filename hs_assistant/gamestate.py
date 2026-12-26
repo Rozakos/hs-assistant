@@ -655,6 +655,19 @@ class GameState:
             return 0
         return hero.int_tag("ATK")
 
+    def hero_swings(self, player_id: int | None) -> int:
+        """Attacks the hero has left, Windfury and weapon charges included."""
+        hero = self.hero(player_id)
+        if hero is None or not self.hero_attack(player_id):
+            return 0
+        weapon_entity = next(
+            (e for e in self._entities_in(ZONE_PLAY, player_id) if e.card_type == "WEAPON"), None
+        )
+        windfury = hero.int_tag("WINDFURY") or (weapon_entity.int_tag("WINDFURY") if weapon_entity else 0)
+        left = max(1, (2 if windfury else 1) - hero.int_tag("NUM_ATTACKS_THIS_TURN"))
+        weapon = self.weapon(player_id)
+        return min(left, max(1, weapon.durability)) if weapon else left
+
     def hero_immune(self, player_id: int | None) -> bool:
         hero = self.hero(player_id)
         return hero is not None and hero.int_tag("IMMUNE") == 1
