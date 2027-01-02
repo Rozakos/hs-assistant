@@ -41,7 +41,7 @@ for line in sys.stdin:
 
 
 def request(mode):
-    return SimpleNamespace(search={"Turn": mode}, steps=[None, None])
+    return SimpleNamespace(search={"Turn": mode}, steps=[None, None], prefer=-1)
 
 
 @pytest.fixture
