@@ -1,0 +1,14 @@
+diff --git a/exp/AutoStonePlay.cs b/exp/AutoStonePlay.cs
+index 7f43425..803d3d7 100644
+--- a/exp/AutoStonePlay.cs
++++ b/exp/AutoStonePlay.cs
+@@ -161,6 +161,9 @@ internal static partial class TurnValueExperiment
+             legal = s.Legal?.Select((t, i) => PlayAction(t, i)).ToArray(),
+         };
+ 
++        if (V7Int(options, "coach_stdin", 0) == 1)
++            return CoachLoop(run.Decks, run.Meta, Start);
++
+         string origin = $"http://127.0.0.1:{http}";
+         using var listener = new HttpListener();
+         listener.Prefixes.Add(origin + "/");

@@ -10,6 +10,7 @@ that changes nothing must cost nothing, and nothing slow runs on the UI thread.
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 import time
 import tkinter as tk
 from collections import OrderedDict
@@ -136,8 +137,10 @@ class Overlay:
         on_ask: Callable[[str], None] | None = None,
         on_toggle_auto: Callable[[bool], None] | None = None,
         on_close: Callable[[], None] | None = None,
+        on_mira: Callable[[], None] | None = None,
     ):
         self.on_ask = on_ask
+        self.on_mira = on_mira
         self.on_toggle_auto = on_toggle_auto
         self.on_close = on_close
 
@@ -151,6 +154,9 @@ class Overlay:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
         self.fonts = T.fonts(self.root)
+        # Plans often share steps when Mira refines an earlier recommendation.
+        self._step_width = lru_cache(maxsize=512)(self.fonts.step.measure)
+        self._note_width = lru_cache(maxsize=256)(self.fonts.note.measure)
         line = self.fonts.card.metrics("linespace")
         self.row_h = max(30, line + 12)
         self.list_row_h = {"deck": max(23, line + 6), "opp": max(26, line + 9)}
@@ -318,6 +324,12 @@ class Overlay:
             activebackground=T.ACCENT, relief="flat", bd=0, highlightthickness=0,
             font=f.body_bold, width=6, cursor="hand2", takefocus=0,
         ).pack(side="right", fill="y")
+        if self.on_mira:
+            tk.Button(
+                entry_row, text="Mira", command=self.on_mira, bg=T.BG_ROW, fg=T.ACCENT,
+                activebackground=T.ACCENT, relief="flat", bd=0, highlightthickness=0,
+                font=f.body_bold, width=6, cursor="hand2", takefocus=0,
+            ).pack(side="right", fill="y", padx=(0, 4))
         self.question.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
         self.question.bind("<Return>", lambda _event: self._ask())
         self._hint = tk.Label(self.question, text=ASK_HINT, bg=T.BG_ROW, fg=T.FG_FAINT,
@@ -331,7 +343,7 @@ class Overlay:
         place(footer, 14, pady=(0, T.PAD))
         self.auto_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
-            footer, text="Auto-advise each turn", variable=self.auto_var,
+            footer, text="Auto Mira" if self.on_mira else "Auto-advise each turn", variable=self.auto_var,
             command=self._toggle_auto, bg=T.BG, fg=T.FG_DIM, selectcolor=T.BG_ROW,
             activebackground=T.BG, activeforeground=T.FG, relief="flat", bd=0,
             highlightthickness=0, font=f.small, cursor="hand2", takefocus=0,
@@ -1074,6 +1086,8 @@ class Overlay:
 
         local = getattr(plan, "source", "claude") == "local"
         source = "QUICK PLAN" if local else "CLAUDE"
+        if getattr(plan, "source", "") == "mira":
+            source = "MIRA"
         if plan.mana_spent:
             source = f"{plan.mana_spent} mana  ·  {source}"
         self.plan_source.configure(text=source, fg=T.FG_DIM if local else T.ACCENT)
@@ -1142,8 +1156,8 @@ class Overlay:
         target_colour = T.FG_DIM if stale else (T.BAD if step.action == "attack" else T.ACCENT)
 
         # Lay the text out first: the row is as tall as it needs to be.
-        gap = f.step.measure("  ")
-        head_w, target_w = f.step.measure(head), f.step.measure(target)
+        gap = self._step_width("  ")
+        head_w, target_w = self._step_width(head), self._step_width(target)
         lines: list[list[tuple[int, str, str, tkfont.Font]]] = []
         if head_w + (gap + target_w if target else 0) <= avail:
             line = [(0, head, colour, f.step)]
@@ -1161,7 +1175,7 @@ class Overlay:
                     lines.append([(0, part, target_colour, f.step)])
                     used = f.step.measure(part)
         if step.note:
-            note_w = f.note.measure(step.note)
+            note_w = self._note_width(step.note)
             if used + 14 + note_w <= avail:
                 lines[-1].append((avail - note_w, step.note, T.FG_DIM, f.note))
             else:

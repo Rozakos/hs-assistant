@@ -143,6 +143,45 @@ def make_app(paths, **settings):
     return assistant, overlay, clock
 
 
+def test_mira_discards_a_late_answer(paths, monkeypatch):
+    assistant, overlay, clock = make_app(paths)
+    initial = object()
+    assistant._mira_pending = (assistant._games, initial, None)
+    assistant._mira_results.put(0)
+    monkeypatch.setattr(app_mod.mira, "decision", lambda state, deck: None)
+    assistant._pump_mira()
+    assert assistant._mira_pending is None
+    assert assistant._plan is None
+
+
+def test_auto_mira_follows_moves_without_repeating_or_calling_claude(paths, monkeypatch):
+    assistant, overlay, clock = make_app(paths, hearthmagician_dir="model", mira_auto=True, use_claude="auto")
+    append(paths.power, new_game())
+    calls = []
+    monkeypatch.setattr(app_mod.mira, "decision", lambda state, deck: state.turn)
+    monkeypatch.setattr(assistant, "_start_mira", calls.append)
+    run(assistant, clock, 5)
+    assert calls == [1]
+    append(paths.power, tag(2, "RESOURCES_USED", 1))
+    run(assistant, clock, 4)
+    assert calls == [1, 1]
+    assert assistant.advisor.sent == 0
+    assistant._set_auto(False)
+    append(paths.power, tag(2, "RESOURCES_USED", 2))
+    run(assistant, clock, 1)
+    assert calls == [1, 1]
+
+
+def test_late_legend_cannot_replace_next_move(paths):
+    assistant, overlay, clock = make_app(paths)
+    plan = plan_mod.Plan(summary="New move", source="mira")
+    assistant._show_plan(plan)
+    assistant._search_ticket = 2
+    assistant._search_results.put((1, assistant._games, None, {"index": 0}))
+    assistant._pump_search()
+    assert overlay.plan is plan
+
+
 def run(assistant, clock, ticks=1, step=0.5):
     for _ in range(ticks):
         clock.now += step

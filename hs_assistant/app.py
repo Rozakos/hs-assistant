@@ -18,7 +18,7 @@ from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import cards, logconfig, plan as plan_mod, snapshot
+from . import cards, logconfig, mira, plan as plan_mod, snapshot
 from .cards import clean_card_text
 from .advisor import Advice, Advisor, Job
 from .capture import ScreenCapture, find_hearthstone_window
@@ -97,7 +97,7 @@ class Assistant:
         self.advisor = advisor or Advisor(config)
         self.capture = capture or ScreenCapture(config.capture_interval, config.capture_keep_frames)
 
-        self.power_log = LogTailer(config.logs_dir, "Power.log", clock=clock)
+        self.power_log = LogTailer(config.logs_dir, "Power.log", from_start=bool(config.hearthmagician_dir), clock=clock)
         self.decks_log = LogTailer(config.logs_dir, "Decks.log", from_start=True, clock=clock)
 
         self.matchup = Matchup()
@@ -141,8 +141,19 @@ class Assistant:
         self._logged_errors: dict[str, float] = {}
 
         self.ingame = None
+        self._mira_policy = None
+        self._mira_pending = None
+        self._mira_results = queue.SimpleQueue()
+        self._mira_shown = None
+        self._mira_checked = None
+        self._search_jobs = queue.SimpleQueue()
+        self._search_results = queue.SimpleQueue()
+        self._search_thread = None
+        self._search_ticket = 0
         if overlay is None:
             kwargs = {}
+            if config.hearthmagician_dir:
+                kwargs["on_mira"] = self.request_mira
             if "on_close" in inspect.signature(Overlay.__init__).parameters:
                 kwargs["on_close"] = self._cancel_request
             overlay = Overlay(
@@ -152,14 +163,12 @@ class Assistant:
                 on_toggle_auto=self._set_auto,
                 **kwargs,
             )
-            # Marks drawn on the cards themselves. Only the mulligan is mapped
-            # so far; the in-game hand fans along an arc and is not calibrated.
             try:
                 self.ingame = InGameOverlay(overlay.root)
             except Exception:
                 self.ingame = None  # never let a cosmetic overlay break the tracker
         self.overlay = overlay
-        self.overlay.auto_var.set(config.use_claude == "auto")
+        self.overlay.auto_var.set(config.mira_auto if config.hearthmagician_dir else config.use_claude == "auto")
         self.overlay.describe_card = self._describe_card
 
     def _describe_card(self, card_id: str) -> str:
@@ -194,6 +203,7 @@ class Assistant:
         self.shutdown()
 
     def shutdown(self) -> None:
+        self._search_jobs.put(None)
         self._cancel_request()
         if self.ingame is not None:
             try:
@@ -223,6 +233,11 @@ class Assistant:
         self.overlay.set_status("Watching logs", "good")
 
     def _set_auto(self, enabled: bool) -> None:
+        if self.config.hearthmagician_dir:
+            self.config.mira_auto = enabled
+            self._mira_checked = None
+            self.overlay.set_status("Auto Mira on" if enabled else "Auto Mira off", "dim")
+            return
         if self.config.use_claude == "off":
             self.overlay.auto_var.set(False)
             self.overlay.set_status("Claude is off (use_claude in config.json)", "warn")
@@ -253,8 +268,11 @@ class Assistant:
         self._step("refresh", self._pump_refresh)
         self._step("plan file", self._pump_plan_file)
         self._step("advice", self._pump_results)
+        self._step("Mira", self._pump_mira)
+        self._step("Legend", self._pump_search)
+        self._step("Auto Mira", self._auto_mira)
         self._step("auto advice", self._maybe_auto_advise)
-        self._step("mulligan marks", self._pump_mulligan_marks)
+        self._step("game marks", self._pump_mulligan_marks)
         self._step("capture", self._pump_capture)
         self._step("calibration", self._maybe_calibration_shot)
         self._step("docking", self._pump_dock)
@@ -521,7 +539,7 @@ class Assistant:
         if self.config.capture_enabled and not self.state.game_over:
             self.capture.start_session("game")
         self.overlay.set_status("Game started", "good")
-        self.overlay.set_advice("Game started. Waiting for the board to develop.", "dim")
+        self.overlay.set_advice("", "dim")
 
     def _on_game_end(self) -> None:
         self._cancel_request()
@@ -566,6 +584,9 @@ class Assistant:
         turn_key = (state.turn, local, mulligan)
         if turn_key != self._turn_key:
             self._turn_key = turn_key
+            if not local and not mulligan and self._plan and self._plan.source in ("local", "mira"):
+                self._show_plan(None)
+                self.overlay.set_status("Watching opponent", "dim")
             if self._plan is not None:
                 only_mulligan = self._plan.steps and all(
                     s.action in plan_mod.MULLIGAN_ACTIONS for s in self._plan.steps
@@ -582,6 +603,10 @@ class Assistant:
         better_data = self._meta_version() != self._planned_meta and (
             self._plan is None or self._plan.source == "local"
         )
+        if self._plan and self._plan.source == "mira":
+            if self._mira_shown != mira.decision(state, self.deck_watcher.deck):
+                self._show_plan(None)
+                moved = True
         if not (moved or better_data) or planner is None or not (local or mulligan):
             return
         self._planned_meta = self._meta_version()
@@ -638,7 +663,7 @@ class Assistant:
         self._show_plan(loaded)
 
     def _pump_mulligan_marks(self) -> None:
-        """Draw keep/toss rings on the cards themselves during the mulligan.
+        """Draw the current Mira move or mulligan verdicts on the game.
 
         Verdicts come from the plan's keep/toss steps, matched to the offered
         cards by name. A card with no verdict gets no ring rather than a
@@ -647,6 +672,14 @@ class Assistant:
         if self.ingame is None:
             return
 
+        move = getattr(self._plan, "_move", None)
+        if (move and self._live() and self.state.is_local_turn() and self.state.options
+                and not self.state.in_mulligan and not self._log_stall_warned):
+            if self.clock() >= self._next_marks:
+                self._next_marks = self.clock() + .15
+                self.ingame.show_move(*move)
+                self._marks_shown = True
+            return
         if not self.state.in_mulligan or self.state.game_over:
             if self._marks_shown:
                 self.ingame.hide()
@@ -672,7 +705,110 @@ class Assistant:
 
     # -- advice ------------------------------------------------------------
 
+    def _auto_mira(self):
+        if not (self.config.hearthmagician_dir and self.config.mira_auto and self._live()):
+            return
+        if self._mira_pending or self._request or self.catching_up:
+            return
+        if self._mira_checked == self._rendered or self.clock() - self._board_changed_at < FLUSH_AFTER:
+            return
+        self._mira_checked = self._rendered
+        if self._plan and (self._plan.lethal or self._plan.source != "local"):
+            return
+        request = mira.decision(self.state, self.deck_watcher.deck)
+        if request:
+            self._start_mira(request)
+
+    def request_mira(self) -> None:
+        if self._mira_pending is not None or self._request is not None:
+            self.overlay.set_status("Waiting for advice", "dim")
+            return
+        request = None if self.catching_up else mira.decision(self.state, self.deck_watcher.deck)
+        if request is None:
+            self.overlay.set_status("Mira needs legal moves on your Standard turn", "warn")
+            return
+        if self._plan and self._plan.lethal:
+            self.overlay.set_status("Quick plan already found lethal", "good")
+            return
+        self._start_mira(request)
+
+    def _start_mira(self, request):
+        self._search_ticket += 1
+        self._mira_pending = (self._games, request, self._plan)
+        self.overlay.set_status("Mira is thinking" if self._mira_policy else "Loading Mira locally…", "dim")
+
+        def score():
+            try:
+                if self._mira_policy is None:
+                    self._mira_policy = mira.Policy(Path(self.config.hearthmagician_dir))
+                self._mira_results.put(self._mira_policy.choose(request))
+            except Exception:
+                log.exception("Mira inference failed")
+                self._mira_results.put(None)
+
+        threading.Thread(target=score, daemon=True).start()
+
+    def _pump_mira(self):
+        if self._mira_pending is None or self._mira_results.empty():
+            return
+        index = self._mira_results.get()
+        game, request, previous = self._mira_pending
+        self._mira_pending = None
+        if index is None:
+            self.overlay.set_status("Mira unavailable — see state/app.log", "warn")
+        elif game != self._games or previous is not self._plan or request != mira.decision(self.state, self.deck_watcher.deck):
+            self.overlay.set_status("Position changed — ask Mira again", "dim")
+        else:
+            self._mira_shown = request
+            log.info("Mira verified current legal move on turn %d among %d candidates",
+                     self.state.turn, len(request.steps))
+            self._show_plan(request.plan(index))
+            self.overlay.set_status("Mira · one move · local CPU", "good")
+            if request.search and self.config.mira_legend:
+                self._search_jobs.put((self._search_ticket, self._games, request))
+                if self._search_thread is None:
+                    self._search_thread = threading.Thread(target=self._search_worker, name="legend", daemon=False)
+                    self._search_thread.start()
+
+    def _search_worker(self):
+        try:
+            with self._mira_policy.search_server() as worker:
+                while True:
+                    job = self._search_jobs.get()
+                    if job is None:
+                        return
+                    ticket, game, request = job
+                    if ticket != self._search_ticket:
+                        continue
+                    try:
+                        move = worker.choose(request)
+                        if move:
+                            self._search_results.put((ticket, game, request, move))
+                        else:
+                            log.info("Legend skipped position with unmatched simulator options")
+                    except Exception:
+                        log.exception("Legend search failed, keeping Mira policy")
+        except Exception:
+            log.exception("Legend server unavailable")
+
+    def _pump_search(self):
+        if self._search_results.empty():
+            return
+        ticket, game, request, move = self._search_results.get()
+        if (ticket != self._search_ticket or game != self._games or self._request
+                or not self._plan or self._plan.source != "mira"
+                or request != mira.decision(self.state, self.deck_watcher.deck)):
+            return
+        plan = request.plan(move["index"])
+        plan.summary = "Mira · Legend search"
+        self._show_plan(plan)
+        self.overlay.set_status("Legend · checked against legal moves", "good")
+        log.info("Legend %s verified on turn %d", move["mode"], self.state.turn)
+
     def request_advice(self, question: str) -> None:
+        if self._mira_pending is not None:
+            self.overlay.set_status("Waiting for Mira", "dim")
+            return
         if self._request is not None:
             self.overlay.set_status("Already waiting on Claude", "warn")
             return
@@ -818,6 +954,8 @@ class Assistant:
             log.warning("could not write plan.json", exc_info=True)
 
     def _maybe_auto_advise(self) -> None:
+        if self.config.hearthmagician_dir and self.config.mira_auto:
+            return
         if self.config.use_claude != "auto" or not self._live():
             return
         if self._request is not None or not self.state.is_local_turn():
@@ -948,6 +1086,7 @@ class Assistant:
 
 def _setup_logging() -> None:
     """Tracebacks go to state/app.log, one rotation."""
+    log.setLevel(logging.INFO)
     path = str(APP_LOG_PATH.resolve())
     for handler in list(log.handlers):
         if getattr(handler, "baseFilename", None) == path:

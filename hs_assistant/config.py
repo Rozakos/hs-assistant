@@ -59,6 +59,10 @@ class Config:
     # --- paths -------------------------------------------------------------
     hearthstone_dir: str = ""
     """Install directory. Its Logs/ subfolder is where Power.log appears."""
+    hearthmagician_dir: str = ""
+    """Optional path to a trusted HearthMagician checkout, including its weights."""
+    mira_auto: bool = False
+    mira_legend: bool = False
 
     # --- Claude ------------------------------------------------------------
     use_claude: str = "ask"

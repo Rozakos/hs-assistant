@@ -140,6 +140,35 @@ def test_a_card_the_game_refuses_is_never_suggested():
     assert steps(planner.quick_plan(game.state)) == [("end_turn", "", "")]
 
 
+def test_mira_uses_current_standard_options_and_one_based_pointers():
+    from hs_assistant.mira import decision
+
+    game = Game()
+    game.hand(30, 3, 2)
+    game.hand(31, 5, 4)
+    game.minion(40, 2, 6, 0, 4)
+    state = game.start()
+    game.feed("DebugPrintOptions", "id=8",
+              "option 0 type=END_TURN mainEntity= error=INVALID errorParam=",
+              "option 1 type=POWER mainEntity=[name=Bolt id=30 zone=HAND] error=NONE",
+              "target 0 entity=[name=Wall id=40 zone=PLAY] error=NONE",
+              "target 1 entity=[name=Hero id=5 zone=PLAY] error=REQ_TARGET",
+              "option 2 type=POWER mainEntity=[name=Yeti id=31 zone=HAND] error=REQ_MINION_CAP")
+    game.read()
+    assert decision(state) is None
+    state.format_type = "FT_STANDARD"
+    request = decision(state)
+    assert steps(request.plan(0)) == [("play", "Bolt", "enemy Wall #1")]
+    assert steps(request.plan(1)) == [("end_turn", "", "")]
+    assert request.plan(0)._move == ((3, 0, 2), (5, 0, 1))
+    assert request.plan(1)._move == ((0, 0, 1), None)
+    action, end = request.sample["Actions"]
+    assert (action["SourceTokenIdx"], action["TargetTokenIdx"]) == (3, 5)
+    assert end["ActionType"] == 5
+    game.tag(40, "DAMAGE", 1)
+    assert decision(game.read()) is None
+
+
 def test_half_a_move_list_is_finished_on_the_next_read():
     game = Game()
     game.hand(30, 5, 4)

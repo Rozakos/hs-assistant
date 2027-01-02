@@ -147,7 +147,12 @@ class PowerLogParser:
         if match:
             self._option = None
             found = ENTITY_ID_RE.search(match["entity"])
-            if match["type"] == "POWER" and found:
+            # Retail logs use INVALID for the empty mainEntity on option zero,
+            # even on turns where the subsequent SendOption selects it.
+            if (match["type"] == "END_TURN" and not match["entity"]
+                    and match["error"] in ("NONE", "INVALID")):
+                self._options[0] = Option(0)  # No source entity for End Turn.
+            elif match["type"] == "POWER" and found:
                 self._option = Option(int(found[1]), match["error"])
                 self._options[self._option.entity_id] = self._option
             return []

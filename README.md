@@ -64,6 +64,38 @@ estimates from public statistics, not knowledge.
 The text box takes a specific question — *"do I have lethal?"* — when you want
 something other than the default line.
 
+### Mira (optional local HearthMagician advice)
+
+With HearthMagician installed, check **Auto Mira** for a new suggestion after
+each move on your Standard turns. Set `"mira_auto": true` in config.json to start
+with it checked. **Mira** also requests one move manually. The first request
+loads the model on CPU. The quick plan stays visible while Mira runs, and a confirmed lethal
+keeps priority. If the board or legal moves change, the assistant drops the
+old answer.
+
+To enable the button on another PC, put the official `ema1301.pt` release in
+the trusted HearthMagician checkout's `weights` folder, install its
+`requirements.txt` in the assistant's virtual environment, and set
+`"hearthmagician_dir": "C:/path/to/HearthMagician"` in `config.json`.
+The assistant imports Python code from that checkout and verifies the model
+checksum. The offline browser server can be closed.
+
+The first suggestion uses the 37.2.2 direct policy with an approximate encoding
+of visible entities and legal targets. It skips unsupported choices and leaves
+missing features at zero.
+
+With `"mira_legend": true`, the local coach worker can refine that move with
+HearthMagician's Legend preset (whole-turn search and 16 sampled replies).
+This requires the modified HearthMagician checkout with `exp/Coach.cs` and
+the stdin branch in `AutoStonePlay.cs`. Build `exp/Experiment.csproj` in Release
+with output `exp/bin/Coach` using the SDK at `%USERPROFILE%\.dotnet\hearthmagician`.
+The assistant checks the result against the current position before displaying it.
+It shows one move at a time. Search skips weapons, secrets, locations, unmatched
+deck counts and positions whose tracked actions cannot be reproduced. Reconstructed
+positions approximate history, buffs and hidden information. The simulator uses
+class-matched deck templates and the tracked remaining cards. Search times out
+after 15 seconds per position. See `state/app.log` for results and failures.
+
 ### Coach mode
 
 `--no-api` runs the entire tracker with no key and no API calls. Every state

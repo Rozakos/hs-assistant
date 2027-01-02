@@ -153,3 +153,26 @@ def hand_card_centres(count: int, width: int, height: int) -> list[tuple[int, in
 
 def hand_mark_radius(width: int, height: int) -> int:
     return max(12, round(render_rect(width, height).width * HAND_RADIUS))
+
+
+def move_point(zone: int, slot: int, count: int, width: int, height: int):
+    """Mira token to client pixels. The board scales with client height."""
+    centre = width / 2
+    fixed = {1: (0, .76), 2: (0, .18), 6: (.166, .76), 7: (.16, .21)}
+    if zone == 0:  # End Turn
+        x, y = .555, .456
+    elif zone in fixed:
+        x, y = fixed[zone]
+    elif not 0 <= slot < count:
+        return None
+    elif zone == 3:
+        # Aim just inside the exposed edge beside the mana gem.
+        offset = slot - (count - 1) / 2
+        x = -.08 + offset * min(.133, .55 / count) + .032
+        y = .906 + min(.044, .014 * abs(offset) ** 2)
+    elif zone in (4, 5):
+        x = (slot - (count - 1) / 2) * .135
+        y = .545 if zone == 4 else .369
+    else:
+        return None
+    return round(centre + x * height), round(y * height)

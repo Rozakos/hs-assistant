@@ -1,8 +1,7 @@
 """A click-through overlay drawn directly on top of the Hearthstone window.
 
-Used for marks that only make sense *on* a card -- the green keep / red toss
-circles during the mulligan. Everything else belongs in the docked panel, which
-never covers the board.
+Marks mulligan decisions and Mira's acting card and target. The detailed plan
+stays in the docked panel.
 
 Two Windows-specific pieces make this work:
 
@@ -19,6 +18,7 @@ so they hold at any resolution.
 from __future__ import annotations
 
 import ctypes
+import math
 import tkinter as tk
 
 from . import geometry, theme
@@ -145,6 +145,53 @@ class InGameOverlay:
         font = ("Segoe UI Black", max(14, radius))
         self.canvas.create_text(cx + 3, cy + 3, text=label, fill=SHADOW, font=font)
         self.canvas.create_text(cx, cy, text=label, fill=colour, font=font)
+
+    def show_move(self, source, target=None):
+        """Outline the acting entity and point to its legal target."""
+        game = _user32.FindWindowW(None, "Hearthstone")
+        if not game or _user32.GetForegroundWindow() != game or not self._follow_game():
+            self.hide()
+            return
+        width, height = self._region["width"], self._region["height"]
+        start = geometry.move_point(*source, width, height)
+        end = geometry.move_point(*target, width, height) if target else None
+        if not start or (target and not end):
+            self.hide()
+            return
+        if not self._begin("move", source, target):
+            return
+        scale = height / 1080
+        stroke = max(3, round(4 * scale))
+        radius = round((29 if source[0] == 3 else 62) * scale)
+        aim = round(60 * scale)
+        mint, gold = "#49ffba", "#ffcb48"
+
+        def ring(point, size, color):
+            x, y = point
+            box = x-size, y-size, x+size, y+size
+            self.canvas.create_oval(*box, outline=SHADOW, width=stroke+4)
+            self.canvas.create_oval(*box, outline=color, width=stroke)
+
+        if end:
+            dx, dy = end[0]-start[0], end[1]-start[1]
+            length = math.hypot(dx, dy)
+            if length > radius + aim:
+                ax, ay = dx/length, dy/length
+                line = (start[0]+radius*ax, start[1]+radius*ay,
+                        end[0]-aim*ax, end[1]-aim*ay)
+                for color, weight in ((SHADOW, stroke+5), (gold, stroke)):
+                    self.canvas.create_line(*line, fill=color, width=weight, arrow=tk.LAST,
+                                            arrowshape=(5*stroke, 6*stroke, 2*stroke))
+            ring(end, aim, gold)
+        ring(start, radius, mint)
+        if source[0] in (3, 4):
+            x, y = start
+            y -= radius
+            badge = max(12, round(15*scale))
+            self.canvas.create_oval(x-badge, y-badge, x+badge, y+badge, fill=mint, outline=SHADOW, width=2)
+            self.canvas.create_text(x, y, text=str(source[1]+1), fill=SHADOW,
+                                    font=("Segoe UI", -badge-3, "bold"))
+        self._reveal()
 
     def show_mulligan(self, verdicts: list[bool]) -> None:
         """Mark each offered card: True = keep (green ✓), False = toss (red ✕).
