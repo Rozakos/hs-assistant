@@ -120,6 +120,10 @@ Discover and other "pick one" screens get direct advice (no search), and each ha
 of a Choose One card is a move of its own. Titans are not covered: the simulator
 has none, and none are in Standard.
 
+To train the network further on your own card, run `tools/hearthmagician/train.py` inside a separate
+HearthMagician checkout with a recipe. It continues from the last saved round after every stop. On an AMD
+card turn off the fused attention kernels in the trainer as well (see `hs_assistant/mira_server.py`).
+
 With `"mira_legend": true`, the local coach worker refines that move with
 HearthMagician's Legend preset (whole-turn search and sampled replies, twice as
 many on a graphics card). Without it there is no turn plan, no other moves, no
