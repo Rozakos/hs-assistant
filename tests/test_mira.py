@@ -198,7 +198,8 @@ def test_a_location_moves_the_marks_and_can_be_used():
     assert decision.plan(0)._move == ((4, 0, 2), (5, 0, 1))
     assert decision.plan(1)._move == ((4, 1, 2), (5, 0, 1))
     assert decision.plan(1).steps[0].note == "Board #2"
-    assert decision.search is None
+    place = next(t for t in decision.search["Tokens"] if t["Slot"] == 9)  # after the minion, first in the row
+    assert place["Attrs"][1] == place["Attrs"][15] == .8  # four uses left, in fifths
 
 
 def test_a_minion_with_nothing_to_target_is_still_playable():
@@ -372,7 +373,7 @@ def test_plays_and_spells_reach_the_network():
                     "target 0 entity=[name=Hero id=5 zone=PLAY] error=NONE")
     state = found.sample["State"]
     assert game.state.plays == [(9, 1, 33)]
-    assert state["Tokens"][0]["Attrs"][24] == .1  # one spell cast
+    assert state["Tokens"][0]["Attrs"][24] == .2  # one spell, which the simulator notes twice
     assert "GLOBAL_SPELLS_PLAYED" in [t["CardId"] for t in state["Tokens"]]
     assert state["Dense128"][64:66] == [1, 1]  # both can reach ten mana
 

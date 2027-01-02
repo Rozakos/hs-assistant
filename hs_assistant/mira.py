@@ -606,8 +606,7 @@ def _board(state, options):
             card = state.card_for(entity)
             attrs = add(entity, 4 + side, slot, card.name if card else "Location")
             health = entity.int_tag("HEALTH")
-            attrs[1] = (health - entity.int_tag("DAMAGE"))/10
-            attrs[15] = health/10
+            attrs[1] = attrs[15] = (health - entity.int_tag("DAMAGE"))/5  # uses left
             attrs[20] = min(15, entity.int_tag("COST", (card.cost if card else 0) or 0))/10
             attrs[21] = entity.int_tag("EXHAUSTED")
             slot += 1
@@ -634,7 +633,8 @@ def _progress(state, player):
     """Spells cast, their schools and the Deathrattle minions of one player so far."""
     cards = [state.card_for(state.entities[i]) for _, who, i in state.plays if who == player and i in state.entities]
     spells = [card for card in cards if card and card.card_type == "SPELL"]
-    return SimpleNamespace(spells=len(spells), schools={card.school for card in spells if card.school in SPELL_SCHOOLS},
+    return SimpleNamespace(spells=2*len(spells),  # the simulator notes a cast when it starts and when it ends
+                           schools={card.school for card in spells if card.school in SPELL_SCHOOLS},
                            deathrattles=state.deathrattles[player])
 
 
@@ -775,8 +775,6 @@ def _moves(state, deck, options, dense, tokens, pointers, labels, points):
         (f"deck of {state.deck_count(me)}, {known} known", known != state.deck_count(me)),
         ("drawn but not in the list: " + ", ".join(c for c, n in remaining.items() if n < 0), min(remaining.values(), default=0) < 0),
         ("unknown weapon", any(weapon and not weapon.card for _, weapon in weapons)),
-        ("secret", any(e.zone == "SECRET" and not e.int_tag("QUEST_PROGRESS_TOTAL") for e in state.entities.values())),
-        ("location", any(e.card_type == "LOCATION" and e.zone == "PLAY" for e in state.entities.values())),
     ) if bad)
     if not result.blocked:
         result.search = dict(
@@ -787,6 +785,8 @@ def _moves(state, deck, options, dense, tokens, pointers, labels, points):
                    for turn, who, i in state.plays if i in state.entities and state.entities[i].card_id
                    and turn < state.turn],
             Shuffled=[dict(Maker=model_id(card), Count=n) for card, n in extra.items()],
+            Secrets=[dict(Card=model_id(e.card_id) if e.card_id else "", Own=p == me, Class=e.tags.get("CLASS") or state.hero_class(p).upper().replace(" ", ""))
+                     for p in players for e in state._entities_in("SECRET", p) if not e.int_tag("QUEST_PROGRESS_TOTAL")],
             Weapons=[dict(Card=model_id(w.card.card_id), Attack=w.attack, Durability=w.durability, Own=p == me)
                      for p, w in weapons if w],
             Quests=[dict(Card=model_id(e.card_id), Progress=e.int_tag("QUEST_PROGRESS"),
@@ -794,7 +794,9 @@ def _moves(state, deck, options, dense, tokens, pointers, labels, points):
                          Used=bool(e.int_tag("EXHAUSTED"))) for p in players for e in state.quests(p)],
             Tokens=[dict(token, Attrs=list(map(float, token["Attrs"])),
                          Age=state.entities[uid].int_tag("NUM_TURNS_IN_PLAY", 2),
-                         Attacks=state.entities[uid].int_tag("NUM_ATTACKS_THIS_TURN"))
+                         Attacks=state.entities[uid].int_tag(
+                             "LOCATION_ACTION_COOLDOWN" if state.entities[uid].card_type == "LOCATION"
+                             else "NUM_ATTACKS_THIS_TURN"))
                     for uid, token in zip(pointers, tokens)],
         )
     return result

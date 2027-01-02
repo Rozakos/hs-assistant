@@ -9,11 +9,13 @@ using SabberStoneCore.Tasks.PlayerTasks;
 internal static partial class TurnValueExperiment
 {
     // Local stdin only. A new search and trace for each observed position.
-    private record CoachToken(string CardId, int Zone, double[] Attrs, int Age, int Attacks);
+    private record CoachToken(string CardId, int Zone, double[] Attrs, int Age, int Attacks, int Slot = 0);
     private record CoachMove(int ActionType, int SourceTokenIdx, int TargetTokenIdx, int ChooseOne);
     private record CoachBoard(long Id, int Turn, string[] Classes, CoachToken[] Tokens, string[] Remaining,
         int EnemyDeck, int Played, CoachMove[] Actions, bool First = true, CoachPlay[] Plays = null, CoachQuest[] Quests = null,
-        CoachWeapon[] Weapons = null, CoachShuffled[] Shuffled = null, int Prefer = -1, bool Dump = false);
+        CoachWeapon[] Weapons = null, CoachShuffled[] Shuffled = null, CoachSecret[] Secrets = null, int Prefer = -1, bool Dump = false);
+    // Ours by name; of the opponent's only the class shows.
+    private record CoachSecret(string Card, string Class, bool Own);
     private record CoachWeapon(string Card, int Attack, int Durability, bool Own);
     private record CoachShuffled(string Maker, int Count);
     // A quest, timed aura or objective: each counts its progress up to a total.
@@ -125,15 +127,15 @@ internal static partial class TurnValueExperiment
             Entity.FromCard(game.Player1, Cards.FromId("CS2_182"), zone: deck);
     }
 
-    private static CoachReply CoachSearch(CoachBoard board, PlaySession session, ExperimentMeta meta)
+    // The live position as a game of our own. skip: what the simulator lacks for it.
+    private static (Game Game, Dictionary<int, int> Pointers, string Skip) CoachBuild(CoachBoard board, ImportedDeck own,
+        ImportedDeck enemy, int seed, ExperimentMeta meta)
     {
-        var own = session.AiDeck;
-        var enemy = session.HumanDeck;
         var config = new GameConfig
         {
             Player1HeroClass = own.Hero.Class, Player2HeroClass = enemy.Hero.Class,
             Player1HeroCard = own.Hero, Player2HeroCard = enemy.Hero,
-            Player1Deck = [], Player2Deck = [], StartPlayer = 1, RandomSeed = session.Seed,
+            Player1Deck = [], Player2Deck = [], StartPlayer = 1, RandomSeed = seed,
             FormatType = FormatType.FT_STANDARD, PoolFormat = GenerationFormat.Standard,
             SkipMulligan = true, History = true, Logging = false, EnableCorpses = true
         };
@@ -150,7 +152,6 @@ internal static partial class TurnValueExperiment
             p[GameTag.FATIGUE] = 0;
         }
         if (!board.First) game.FirstPlayer = game.Player2;
-        session.Ai.CoachDeck(board.Remaining);
         game.BeginLiveSnapshotHistory();
         // Kindred and the like look at what each player played on their last turn. Before the hand: it changes costs.
         foreach (var (who, ours, turn) in new[] { (game.Player1, true, board.Turn - 2), (game.Player2, false, board.Turn - 1) })
@@ -159,7 +160,7 @@ internal static partial class TurnValueExperiment
             who.RestoreCardsPlayedPreviousTurn(last);
             who.NumElementalsPlayedLastTurn = last.Count(c => c.IsRace(Race.ELEMENTAL));
         }
-        var rng = new Random(session.Seed);
+        var rng = new Random(seed);
         foreach (var id in board.Remaining.OrderBy(_ => rng.Next()))
             Entity.FromCard(game.Player1, Cards.FromId(id), zone: game.Player1.DeckZone);
         foreach (var added in board.Shuffled ?? []) CoachShuffle(game, added);
@@ -171,9 +172,10 @@ internal static partial class TurnValueExperiment
 
         // The board first: entering it sets off cards, and the numbers written below must be the last word.
         var placed = new Minion[board.Tokens.Length];
+        bool Location(CoachToken t) => t.Zone is 4 or 5 && TryCard(t.CardId)?.Type == CardType.LOCATION;
         for (int i = 0; i < placed.Length; i++)
         {
-            if (board.Tokens[i].Zone is not (4 or 5)) continue;
+            if (board.Tokens[i].Zone is not (4 or 5) || Location(board.Tokens[i])) continue;
             placed[i] = (Minion)Add(players[board.Tokens[i].Zone - 4], board.Tokens[i].CardId, Zone.PLAY);
             foreach (var p in players)  // a Colossal brings its parts again
                 foreach (var extra in p.BoardZone.Where(m => !placed.Contains(m)).ToArray())
@@ -182,6 +184,16 @@ internal static partial class TurnValueExperiment
         foreach (var body in placed.Where(m => m?.Card.ColossalAppendageIds != null))
             foreach (var part in placed.Where(m => m != null && m.Controller == body.Controller && body.Card.ColossalAppendageIds.Contains(m.Card.Id)))
                 part[GameTag.CREATOR] = part[GameTag.DISPLAYED_CREATOR] = body.Id;
+
+        // Between the minions: the slot holds 8 * (place in the row + 1).
+        var locations = new Dictionary<int, BoardObject>();
+        foreach (var (t, i) in board.Tokens.Select((t, i) => (t, i)).Where(x => Location(x.t)).OrderBy(x => x.t.Slot))
+        {
+            var row = players[t.Zone - 4];
+            var place = (BoardObject)Entity.FromCard(row, Cards.FromId(t.CardId));
+            row.BoardZone.Add(place, Math.Clamp(t.Slot / 8 - 1, 0, row.BoardZone.SlotCount));
+            locations[i] = place;
+        }
 
         var pointers = new Dictionary<int, int>();
         for (int i = 0; i < board.Tokens.Length; i++)
@@ -198,6 +210,8 @@ internal static partial class TurnValueExperiment
                 p.Hero.Damage = Stat(2) - Stat(0);
                 p.Hero.Armor = Stat(1);
                 p.Hero.IsFrozen = Flag(4);
+                p[GameTag.CORPSES] = Stat(16);
+                game.SyncLiveGlobalProgress(p, (int)Math.Round(t.Attrs[19] * 4), 0, (int)Math.Round(t.Attrs[20] * 5), 0, 0, 0, null, Stat(26), null);
                 p.BaseMana = Stat(12);
                 p.UsedMana = Math.Max(0, Stat(12) - Stat(11));
                 p.TemporaryMana = Math.Max(0, Stat(11) - Stat(12));
@@ -205,7 +219,7 @@ internal static partial class TurnValueExperiment
                 if ((board.Weapons ?? []).FirstOrDefault(w => w.Own == (p == game.Player1)) is { } held)
                 {
                     if (TryCard(held.Card) is not { } card || Entity.FromCard(p, card) is not Weapon weapon)
-                        return new(-1, -1, "skip", "weapon " + held.Card);
+                        return (null, null, "weapon " + held.Card);
                     p.Hero.AddWeapon(weapon);
                     weapon.AttackDamage = held.Attack;
                     weapon.Durability = held.Durability;
@@ -227,6 +241,17 @@ internal static partial class TurnValueExperiment
                     item[GameTag.ATK] = Stat(10);
                     item[GameTag.HEALTH] = Stat(11);
                 }
+            }
+            else if (locations.TryGetValue(i, out var place))
+            {
+                item = place;
+                int uses = (int)Math.Round(t.Attrs[1] * 5), full = Math.Max(uses, place.Card.Health);
+                place[GameTag.HEALTH] = full;
+                place[GameTag.DAMAGE] = full - uses;
+                place.Location.UsesCompleted = full - uses;
+                place.IsExhausted = Flag(21);
+                place[GameTag.EXHAUSTED] = Flag(21) ? 1 : 0;
+                place[GameTag.LOCATION_ACTION_COOLDOWN] = t.Attacks;
             }
             else if (t.Zone <= 5)
             {
@@ -261,11 +286,30 @@ internal static partial class TurnValueExperiment
             var spell = TryCard(quest.Card) is { } card ? Entity.FromCard(owner, card) as Spell : null;
             if (spell is { IsAura: true }) spell = AuraSpellRules.Install(spell);
             else if (spell != null && ObjectiveRules.IsObjective(spell)) spell = ObjectiveRules.Install(spell);
-            else if (spell == null || !QuestRules.Install(spell)) return new(-1, -1, "skip", "quest " + quest.Card);
+            else if (spell == null || !QuestRules.Install(spell)) return (null, null, "quest " + quest.Card);
             spell.QuestProgress = quest.Progress;
             spell[GameTag.QUEST_PROGRESS_TOTAL] = quest.Total;
             spell[GameTag.EXHAUSTED] = quest.Used ? 1 : 0;
             if (spell.IsAura) AuraSpellRules.Resume(spell);  // shows the turns left
+        }
+        foreach (var secret in board.Secrets ?? [])
+        {
+            var owner = players[secret.Own ? 0 : 1];
+            // The search takes the opponent's away; the network only sees how many there are.
+            var card = TryCard(secret.Card) ?? Cards.All.FirstOrDefault(c => c.IsSecret && c.Implemented && c.Collectible
+                && c.Class.ToString() == secret.Class && !owner.SecretZone.HasSameCard(c));
+            if (card != null && Entity.FromCard(owner, card) is Spell waiting && SigilRules.IsSigil(waiting))
+            {
+                // Arms itself as when cast, then waits where everyone can see it.
+                waiting.Power?.PowerTask?.Process(game, owner, waiting, null, new TaskStack());
+                if (waiting.ActivatedTrigger == null) waiting.Power?.Trigger?.Activate(waiting);
+                if (!SigilRules.Install(owner, waiting)) return (null, null, "sigil " + secret.Card);
+                continue;
+            }
+            if (secret.Card != "" && card is not { IsSecret: true }) return (null, null, "secret " + secret.Card);
+            if (card == null || owner.SecretZone.IsFull) continue;
+            var spell = (Spell)Entity.FromCard(owner, card, zone: owner.SecretZone);
+            if (secret.Own) spell.Power?.Trigger?.Activate(spell);
         }
         game.Player1.NumCardsPlayedThisTurn = board.Played;
         // Both players' cards of earlier turns. Each gets an entity number of its own: the opponent's are counted by it.
@@ -278,12 +322,34 @@ internal static partial class TurnValueExperiment
                 long id = past.Sequence;
                 past.Append(new ManaSpentFact(id, play.Turn, who, who, ++entity, 0, 0, HistoryPaymentKind.Play, id));
                 past.Append(new CardPlayedFact(past.Sequence, play.Turn, who, who, entity, past.Definition(card), card, play.Original, id, 0));
-                if (card.Type == CardType.SPELL)
+                // Started and completed: the engine notes both, and the network counts both.
+                if (card.Type == CardType.SPELL) foreach (var step in new[] { HistoryCastOutcome.Started, HistoryCastOutcome.Completed })
                     past.Append(new SpellCastFact(past.Sequence, play.Turn, who, who, entity, past.Definition(card), card, play.Original, past.Sequence,
-                        HistoryCastKind.Player, HistoryCastOutcome.Completed));
+                        HistoryCastKind.Player, step));
                 past.Append(new CardPlayCompletedFact(past.Sequence, play.Turn, who, who, id));
             }
         game.SyncLiveTurnHistory();
+        // What we saw already includes the help of the others on the board, which they give again here.
+        game.AuraUpdate();
+        for (int i = 0; i < placed.Length; i++)
+            if (placed[i] is { } m)
+            {
+                int attack = (int)Math.Round(board.Tokens[i].Attrs[0] * 10), health = (int)Math.Round(board.Tokens[i].Attrs[1] * 10);
+                // Writing sets the own part, reading adds the help.
+                m.AttackDamage = attack;
+                if (m.AttackDamage != attack) m.AttackDamage = 2 * attack - m.AttackDamage;
+                int damage = m.Damage, full = health + damage;
+                if (m.Health != health) { m[GameTag.HEALTH] = full; if (m.Health != health) m[GameTag.HEALTH] = full + health - m.Health; }
+                if (m.Damage != damage) m.Damage = damage;
+            }
+        return (game, pointers, null);
+    }
+
+    private static CoachReply CoachSearch(CoachBoard board, PlaySession session, ExperimentMeta meta)
+    {
+        var (game, pointers, skip) = CoachBuild(board, session.AiDeck, session.HumanDeck, session.Seed, meta);
+        if (skip != null) return new(-1, -1, "skip", skip);
+        session.Ai.CoachDeck(board.Remaining);
         int Index(PlayerTask task)
         {
             var a = DescribeAutoAction(task, pointers);

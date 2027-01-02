@@ -42,3 +42,16 @@ index 619c29e..9928440 100644
                      FairBotState observed = null;
                      if (job.Observer != null)
                      {
+diff --git a/exp/Experiment.cs b/exp/Experiment.cs
+index 1b5294a..ca8f672 100644
+--- a/exp/Experiment.cs
++++ b/exp/Experiment.cs
+@@ -77,6 +77,8 @@ internal static class Experiment
+             return TurnValueExperiment.AutoStoneExpertCollect(args[1..]);
+         if (args.FirstOrDefault() == "autostone-rollout")
+             return TurnValueExperiment.AutoStoneRollout(args[1..]);
++        if (args.FirstOrDefault() == "coach-check")
++            return TurnValueExperiment.CoachCheck(args[1..]);
+         if (args.FirstOrDefault() == "autostone-engine-bench")
+             return TurnValueExperiment.AutoStoneEngineBench(args[1..]);
+         if (args.FirstOrDefault() == "autostone-replay")
