@@ -398,6 +398,20 @@ def test_with_mira_the_chat_is_gone_and_her_answers_show():
         ui.root.destroy()
 
 
+def test_a_choice_shows_every_card_and_names_one(ui):
+    from hs_assistant.ingame import InGameOverlay
+
+    marks = InGameOverlay.__new__(InGameOverlay)
+    marks.canvas = tk.Canvas(ui.root)
+    marks.draw_choice([.31, .6, .09], 1, 1660, 1052)
+    assert texts(marks.canvas) == ["31%", "PICK  60%", "9%"]
+    marks.canvas.destroy()
+    ui.set_plan(Plan(source="mira", steps=[Step("pick", "Watfin")],
+                     choices=[("Wyrm", "Well Rested", .31), ("Watfin", "", .6), ("Shadewing", "", .09)]), lambda name: None)
+    settle(ui)
+    assert {"Wyrm", "+ Well Rested", "31%", "60%"} <= set(texts(ui.plan_canvas))
+
+
 def test_a_new_minion_gets_a_mark_where_it_goes(ui):
     from hs_assistant.geometry import gap_point, move_point
     from hs_assistant.ingame import InGameOverlay

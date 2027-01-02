@@ -747,11 +747,14 @@ class Assistant:
             return
 
         move = getattr(self._plan, "_move", None)
-        if (move and self._live() and self.state.is_local_turn() and self.state.options
+        if (move and self._live() and self.state.is_local_turn() and (self.state.options or self.state.choice_shown)
                 and not self.state.in_mulligan and not self._log_stall_warned):
             if self.clock() >= self._next_marks:
                 self._next_marks = self.clock() + .15
-                self.ingame.show_move(*move)
+                if self._plan.choices:
+                    self.ingame.show_choice([share for _, _, share in self._plan.choices], move[0][1])
+                else:
+                    self.ingame.show_move(*move)
                 self._marks_shown = True
             return
         if not self.state.mulligan_open or self.state.game_over:

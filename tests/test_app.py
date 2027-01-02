@@ -743,3 +743,23 @@ def test_guesses_go_only_on_the_hand_they_were_made_for(paths):
     assert assistant._with_guesses(slots)[0]["guesses"] == [("Brawl", .4)]
     assert "guesses" not in slots[1]
     assert "guesses" not in assistant._with_guesses([dict(known="", coin=False)])[0]
+
+
+def test_a_choice_is_marked_though_no_move_is_offered(paths, monkeypatch):
+    assistant, overlay, clock = make_app(paths)
+    drawn = []
+    assistant.ingame = SimpleNamespace(show_choice=lambda *what: drawn.append(what), hide=lambda: drawn.append("hide"))
+    append(paths.power, new_game())
+    run(assistant, clock, 2)
+    plan = plan_mod.Plan(steps=[plan_mod.Step("pick", "Watfin")], source="mira",
+                         choices=[("Wyrm", "", .3), ("Watfin", "", .7)])
+    plan._move = (8, 1, 2), None
+    assistant._plan = plan
+    assert not assistant.state.options
+    monkeypatch.setattr(assistant, "_live", lambda: True)
+    assistant._pump_mulligan_marks()
+    assert ([.3, .7], 1) not in drawn  # announced, not on screen yet
+    assistant.state.choice_shown = True
+    clock.now += 1
+    assistant._pump_mulligan_marks()
+    assert drawn[-1] == ([.3, .7], 1)

@@ -243,6 +243,13 @@ class PowerLogParser:
             found = CHOICE_ID_RE.match(body.strip())
             return self._flush() + [Event(kind="chosen", entity_id=int(found[1]))] if found else []
 
+        if method == "ChoiceCardMgr.WaitThenShowChoices":
+            # The cards are on screen from here, seconds after the game decided on them.
+            found = CHOICE_ID_RE.match(body.strip())
+            if found and body.rstrip().endswith("BEGIN"):
+                return self._flush() + [Event(kind="choice_shown", entity_id=int(found[1]))]
+            return []
+
         if method == "GameState.DebugPrintGame":
             name_match = PLAYER_NAME_RE.search(body)
             if name_match:

@@ -12,7 +12,10 @@ internal static partial class TurnValueExperiment
     private record CoachToken(string CardId, int Zone, double[] Attrs, int Age, int Attacks);
     private record CoachMove(int ActionType, int SourceTokenIdx, int TargetTokenIdx, int ChooseOne);
     private record CoachBoard(long Id, int Turn, string[] Classes, CoachToken[] Tokens, string[] Remaining,
-        int EnemyDeck, int Played, CoachMove[] Actions, bool First = true, CoachPlay[] Plays = null, bool Dump = false);
+        int EnemyDeck, int Played, CoachMove[] Actions, bool First = true, CoachPlay[] Plays = null, CoachQuest[] Quests = null,
+        bool Dump = false);
+    // A quest, timed aura or objective: each counts its progress up to a total.
+    private record CoachQuest(string Card, int Progress, int Total, bool Own, bool Used);
     private record CoachPlay(string Card, int Turn, bool Own, bool Original);
 
     private static int CoachLoop(ImportedDeck[] decks, ExperimentMeta meta,
@@ -138,6 +141,20 @@ internal static partial class TurnValueExperiment
             Entity.FromCard(game.Player2, enemy.Main[i % enemy.Main.Length],
                 zone: i < enemyHand ? game.Player2.HandZone : game.Player2.DeckZone);
 
+        // The board first: entering it sets off cards, and the numbers written below must be the last word.
+        var placed = new Minion[board.Tokens.Length];
+        for (int i = 0; i < placed.Length; i++)
+        {
+            if (board.Tokens[i].Zone is not (4 or 5)) continue;
+            placed[i] = (Minion)Add(players[board.Tokens[i].Zone - 4], board.Tokens[i].CardId, Zone.PLAY);
+            foreach (var p in players)  // a Colossal brings its parts again
+                foreach (var extra in p.BoardZone.Where(m => !placed.Contains(m)).ToArray())
+                    p.SetasideZone.Add(p.BoardZone.Remove(extra));
+        }
+        foreach (var body in placed.Where(m => m?.Card.ColossalAppendageIds != null))
+            foreach (var part in placed.Where(m => m != null && m.Controller == body.Controller && body.Card.ColossalAppendageIds.Contains(m.Card.Id)))
+                part[GameTag.CREATOR] = part[GameTag.DISPLAYED_CREATOR] = body.Id;
+
         var pointers = new Dictionary<int, int>();
         for (int i = 0; i < board.Tokens.Length; i++)
         {
@@ -175,7 +192,7 @@ internal static partial class TurnValueExperiment
             }
             else if (t.Zone <= 5)
             {
-                var m = (Minion)Add(p, t.CardId, Zone.PLAY);
+                var m = placed[i];
                 item = m;
                 // Created asleep when the card says so, but the one in the game may be awake.
                 if (!Flag(17) && m.IsDormant)
@@ -199,6 +216,18 @@ internal static partial class TurnValueExperiment
                 game.SyncLiveHandCost(item, Stat(8));
             }
             pointers[item.Id] = i + 1;
+        }
+        foreach (var quest in board.Quests ?? [])
+        {
+            var owner = players[quest.Own ? 0 : 1];
+            var spell = TryCard(quest.Card) is { } card ? Entity.FromCard(owner, card) as Spell : null;
+            if (spell is { IsAura: true }) spell = AuraSpellRules.Install(spell);
+            else if (spell != null && ObjectiveRules.IsObjective(spell)) spell = ObjectiveRules.Install(spell);
+            else if (spell == null || !QuestRules.Install(spell)) return new(-1, -1, "skip", "quest " + quest.Card);
+            spell.QuestProgress = quest.Progress;
+            spell[GameTag.QUEST_PROGRESS_TOTAL] = quest.Total;
+            spell[GameTag.EXHAUSTED] = quest.Used ? 1 : 0;
+            if (spell.IsAura) AuraSpellRules.Resume(spell);  // shows the turns left
         }
         game.Player1.NumCardsPlayedThisTurn = board.Played;
         // Both players' cards of earlier turns. Each gets an entity number of its own: the opponent's are counted by it.

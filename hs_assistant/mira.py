@@ -74,6 +74,8 @@ class Judgement:
     """Per card in their hand, left to right: likely card ids with their chance."""
     keep: list[float] = field(default_factory=list)
     """Mulligan only: how much Mira wants to keep each offered card."""
+    shares: list[float] = field(default_factory=list)
+    """How much Mira prefers each move. They add up to 1."""
 
 
 @dataclass
@@ -113,6 +115,8 @@ class Decision:
     search: dict | None = None
     names: list[str] = field(default_factory=list)
     """What to call each token in a plan."""
+    gifts: list[str] = field(default_factory=list)
+    """For a choice: the Dark Gift that comes with each card, or nothing."""
 
     def find(self, source, target=None, sub=-1):
         """The move the player made, as its number here. None if it is not one of ours."""
@@ -201,7 +205,10 @@ class Decision:
         return Step(action, self.names[source-1], aim) if action else None
 
     def advice(self, judgement):
-        return self.plan(judgement.index)
+        plan = self.plan(judgement.index)
+        if self.steps[judgement.index].action == "pick" and judgement.shares:
+            plan.choices = [(step.card, gift, share) for step, gift, share in zip(self.steps, self.gifts, judgement.shares)]
+        return plan
 
     def plan(self, index):
         plan = Plan(steps=[self.steps[index]],
@@ -330,6 +337,15 @@ def _sample(state, deck, dense, tokens, actions):
                 Actions=actions)
 
 
+GIFT_MAKER = "EDR_102t"
+# What each Dark Gift changes on the card it comes with. The network sees the card as it will be once picked.
+GIFTS = {
+    "EDR_100t": dict(ATK=3, LIFESTEAL=1), "EDR_100t1": dict(ATK=2, HEALTH=2), "EDR_100t2": dict(COST=-2, ATK=-2),
+    "EDR_100t3": dict(HEALTH=4, TAUNT=1), "EDR_100t6": dict(CHARGE=1), "EDR_100t8": dict(ATK=4, HEALTH=5),
+    "EDR_100t9": dict(REBORN=1), "EDR_100t13": dict(DIVINE_SHIELD=1, WINDFURY=1),
+}
+
+
 def _pick(state, deck, choice, dense, tokens, pointers, points):
     """One candidate per card a Discover offers, encoded as the network saw them in training."""
     dense[105] = 1
@@ -338,40 +354,50 @@ def _pick(state, deck, choice, dense, tokens, pointers, points):
     offering = state.entities.get(source_id)
     source_card = model_id((offering.card_id if offering else "") or (source.card_id if source else ""))
     mana = state.mana(state.local_player_id)[0]
-    actions, steps = [], []
+    actions, steps, gifts = [], [], []
     for slot, ref in enumerate(choice.choices):
         entity = state.entities[ref.entity_id]
         card = state.card_for(entity)
         if card is None:
             return None  # a hidden card: nothing to judge
 
+        gift = state.entities.get(entity.int_tag("DARK_GIFT_ENTITY")) if source_card == GIFT_MAKER else None
+        gift = gift.card_id if gift else ""
+        gives = GIFTS.get(gift, {})
+
         def has(*names):
-            return any(entity.int_tag(name) or name in card.mechanics for name in names)
+            return any(entity.int_tag(name) or name in card.mechanics or name in gives for name in names)
 
         def stat(name, printed):
             return max(0, entity.int_tag(name, printed or 0))
 
-        cost = stat("COST", card.cost)
+        cost = max(0, stat("COST", card.cost) + gives.get("COST", 0))
         attack, health = (card.attack or 0, card.health or 0)
         attrs = [0.] * 56
         attrs[:12] = [cost/10, cost <= mana, attack/10, health/10, has("TAUNT"), has("DIVINE_SHIELD"),
                       has("DEATHRATTLE"), card.card_type == "SPELL", card.card_type == "MINION",
                       card.card_type in ("WEAPON", "LOCATION"),
-                      min(99, stat("ATK", attack))/10, min(99, stat("HEALTH", health))/10]
+                      min(99, max(0, stat("ATK", attack) + gives.get("ATK", 0)))/10,
+                      min(99, stat("HEALTH", health) + gives.get("HEALTH", 0))/10]
         attrs[12:19] = [has(name) for name in ("RUSH", "CHARGE", "LIFESTEAL", "POISONOUS", "REBORN")] + [
             has("WINDFURY", "MEGA_WINDFURY"), has("BATTLECRY")]
         school = entity.tag("SPELL_SCHOOL")
         attrs[19] = (int(school) if school.isdigit() else
                      SPELL_SCHOOLS.index(school) + 1 if school in SPELL_SCHOOLS else 0) / 8
         tokens.append(dict(CardId=model_id(entity.card_id), Zone=8, Slot=min(slot, 7), Attrs=attrs))
+        if gift:
+            tokens[-1].update(CompIds=[gift + ("e1" if gift == "EDR_100t8" else "e")], CompRoles=[ENCHANTED])
+        given = state.cards.by_card_id(gift) if gift else None
+        gifts.append(given.name if given else "")
         points.append((8, slot, len(choice.choices)))
         pointers.setdefault(ref.entity_id, len(tokens))
-        steps.append(Step("pick", card.name, "", f"Card {slot+1} of {len(choice.choices)}"))
+        steps.append(Step("pick", card.name, "", (f"With {gifts[-1]}, card" if gifts[-1] else "Card")
+                          + f" {slot+1} of {len(choice.choices)}"))
         actions.append(dict(ActionType=4, SourceTokenIdx=pointers.get(source_id, -1), TargetTokenIdx=len(tokens),
                             SourceCardId=source_card, TargetCardId=tokens[-1]["CardId"], Position=-1, ChooseOne=-1,
                             HasTarget=True, TargetIsOwnHero=False, TargetIsEnemyHero=False,
                             IsMinionPlayWithBoard=False))
-    return Decision(_sample(state, deck, dense, tokens, actions), steps, list(pointers), points)
+    return Decision(_sample(state, deck, dense, tokens, actions), steps, list(pointers), points, gifts=gifts)
 
 
 def mulligan(state, deck=None):
@@ -738,7 +764,8 @@ def _moves(state, deck, options, dense, tokens, pointers, labels, points):
     # Decline search where the snapshot cannot reproduce major public effects.
     if (len(actions) > 1 and sum(remaining.values()) == state.deck_count(me)
             and all(n >= 0 for n in remaining.values())
-            and all(not state.weapon(p) and not state.secrets(p) for p in players)
+            and all(not state.weapon(p) for p in players)
+            and all(e.int_tag("QUEST_PROGRESS_TOTAL") for e in state.entities.values() if e.zone == "SECRET")
             and not any(e.card_type == "LOCATION" and e.zone == "PLAY" for e in state.entities.values())):
         result.search = dict(
             Turn=state.turn, Classes=[state.hero_class(p).upper().replace(" ", "") for p in players],
@@ -747,6 +774,9 @@ def _moves(state, deck, options, dense, tokens, pointers, labels, points):
             Plays=[dict(Card=model_id(state.entities[i].card_id), Turn=turn, Own=who == me, Original=state.entities[i].original)
                    for turn, who, i in state.plays if i in state.entities and state.entities[i].card_id
                    and turn < state.turn],
+            Quests=[dict(Card=model_id(e.card_id), Progress=e.int_tag("QUEST_PROGRESS"),
+                         Total=e.int_tag("QUEST_PROGRESS_TOTAL"), Own=p == me,
+                         Used=bool(e.int_tag("EXHAUSTED"))) for p in players for e in state.quests(p)],
             Tokens=[dict(token, Attrs=list(map(float, token["Attrs"])),
                          Age=state.entities[uid].int_tag("NUM_TURNS_IN_PLAY", 2),
                          Attacks=state.entities[uid].int_tag("NUM_ATTACKS_THIS_TURN"))
@@ -801,7 +831,8 @@ class Policy:
         logits = output["policy_logits"][0]
         if not torch.isfinite(logits).all():
             raise ValueError("Invalid policy scores")
-        return Judgement(logits.argmax().item(), self._win(output), self._their_hand(request.sample, output))
+        return Judgement(logits.argmax().item(), self._win(output), self._their_hand(request.sample, output),
+                         shares=logits[:len(request.steps)].float().softmax(-1).tolist())
 
     @staticmethod
     def _win(output):

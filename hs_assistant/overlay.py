@@ -1135,7 +1135,7 @@ class Overlay:
             key = (
                 status, plan.summary, tuple(plan.watch_for),
                 getattr(plan, "source", "claude"), bool(getattr(plan, "lethal", False)),
-                plan.mana_spent, plan.more, tuple(plan.others[:3]), tuple(plan.replies[:3]), plan.reply_damage,
+                plan.mana_spent, plan.more, tuple(plan.choices), tuple(plan.others[:3]), tuple(plan.replies[:3]), plan.reply_damage,
                 tuple((s.action, s.card, s.target, s.note) for s in plan.steps),
             )
         first_lookup = self._plan is None
@@ -1237,6 +1237,27 @@ class Overlay:
                 canvas.create_text(10, y, anchor="nw", text=part, fill=colour, font=f.note)
                 y += line
 
+        if plan.choices:
+            y += 6
+            canvas.create_text(10, y, anchor="nw", text="HOW MUCH MIRA PREFERS EACH", fill=T.FG_DIM, font=f.small_bold)
+            y += f.small_bold.metrics("linespace") + 4
+            best = max(share for _, _, share in plan.choices)
+            left, room = width - 10 - f.body_bold.measure("100%") - 78, 70
+            for name, extra, share in plan.choices:
+                first, height = share == best, f.body_bold.metrics("linespace")
+                middle = y + height // 2
+                text = _ellipsize(name, f.body_bold, left - 20)
+                canvas.create_text(10, middle, anchor="w", text=text, font=f.body_bold, fill=T.FG if first else T.FG_DIM)
+                used = 10 + f.body_bold.measure(text) + 8
+                canvas.create_rectangle(left, middle - 3, left + room, middle + 3, fill=T.LINE, width=0)
+                canvas.create_rectangle(left, middle - 3, left + max(2, round(room * share)), middle + 3,
+                                        fill=T.GOOD if first else T.FG_DIM, width=0)
+                canvas.create_text(width - 10, middle, anchor="e", text=f"{share:.0%}", font=f.body_bold,
+                                   fill=T.GOOD if first else T.FG_DIM)
+                if extra and left - used > 40:
+                    canvas.create_text(used, middle, anchor="w", font=f.note, fill=T.FG_DIM,
+                                       text=_ellipsize("+ " + extra, f.note, left - used - 8))
+                y += height + 5
         if plan.more:
             y += 2
             write("Then look again: the next card is not known yet", T.FG_DIM)
@@ -1257,7 +1278,7 @@ class Overlay:
             names = ", ".join(f"{name} {share:.0%}" for name, share in plan.replies[:3])
             damage = f". You take about {plan.reply_damage:.0f}" if plan.reply_damage >= 1 else ""
             write(f"They may answer with {names}{damage}", T.WARN)
-        return y + 6 if plan.more or plan.others or plan.replies else y
+        return y + 6 if plan.choices or plan.more or plan.others or plan.replies else y
 
     def _draw_step(self, index: int, step, card_lookup, y: int, width: int, stale: bool,
                    later: bool = False) -> int:

@@ -389,3 +389,50 @@ def test_mulligan_answers_keep_the_order_on_screen():
     assert [(s.action, s.card, s.note) for s in plan.steps] == [
         ("keep", "Yeti", "Mira: 97% sure"), ("toss", "Bolt", "Mira: 90% sure"), ("toss", "Yeti", "Mira: 80% sure")]
     assert plan._verdicts == [True, False, False]
+
+
+def test_a_dark_gift_changes_what_the_network_sees():
+    game = standard()
+    game.power("FULL_ENTITY - Creating ID=31 CardID=EDR_102t", "    tag=ZONE value=SETASIDE", "    tag=CONTROLLER value=1")
+    for ident, gift in ((73, "EDR_100t1"), (74, "EDR_100t6")):
+        game.power(f"FULL_ENTITY - Creating ID={ident} CardID={gift}", "    tag=ZONE value=SETASIDE", "    tag=CONTROLLER value=1")
+    plain = mira.decision(discover(game))
+    game.tag(70, "DARK_GIFT_ENTITY", 73)
+    found = mira.decision(game.state)
+    yeti, before = (d.sample["State"]["Tokens"][d.sample["Actions"][0]["TargetTokenIdx"]-1] for d in (found, plain))
+    assert [round(a - b, 2) for a, b in zip(yeti["Attrs"][10:12], before["Attrs"][10:12])] == [.2, .2]
+    assert yeti["CompIds"] == ["EDR_100t1e"] and "CompIds" not in before
+    plan = found.advice(mira.Judgement(1, shares=[.25, .6, .15]))
+    assert [round(share, 2) for _, _, share in plan.choices] == [.25, .6, .15]
+    assert plan.choices[0][:2] == ("Yeti", "")  # this card list has no name for the gift
+
+
+def test_quests_are_not_secrets():
+    game = standard()
+    state = game.state
+    game.entity(50, 1, 9, "SECRET", QUEST_PROGRESS_TOTAL=3, QUEST_PROGRESS=2)
+    game.entity(51, 2, 0, "SECRET")
+    game.tag(50, "EXHAUSTED", 1)  # the block above is complete once another line follows
+    assert state.secrets(1) == [] and len(state.secrets(2)) == 1
+    assert [e.entity_id for e in state.quests(1)] == [50] and state.quests(2) == []
+
+
+def test_a_window_narrower_than_16_to_9_keeps_the_height():
+    # Measured on a live Discover in a 1660 x 1052 window.
+    spots = [geometry.move_point(8, slot, 3, 1660, 1052) for slot in range(3)]
+    for (x, y), seen in zip(spots, (431, 829, 1230)):
+        assert abs(x - seen) < 8 and abs(y - 431) < 15
+    x, y = geometry.move_point(6, 0, 1, 1660, 1052)
+    assert abs(x - 1003) < 6 and abs(y - 804) < 8
+
+
+def test_a_choice_counts_as_shown_only_when_the_cards_appear():
+    game = standard()
+    state = discover(game)
+    assert state.choice and not state.choice_shown
+    game.feed("DebugPrintPower", "")
+    for text, shown in (("id=3 WAIT for taskList 49", False), ("id=2 BEGIN", False), ("id=3 BEGIN", True)):
+        for event in game.parser.feed(f"D 12:00:00.0000000 ChoiceCardMgr.WaitThenShowChoices() - {text}"):
+            state.apply(event)
+        assert state.choice_shown == shown
+    assert state.choice

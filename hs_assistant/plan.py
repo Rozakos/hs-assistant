@@ -143,6 +143,8 @@ class Plan:
     """The turn goes on after these steps, with a card not in hand yet."""
     others: list[tuple[str, float]] = field(default_factory=list)
     """Other first moves and what they change in the chance to win."""
+    choices: list[tuple[str, str, float]] = field(default_factory=list)
+    """Every card of a "pick one": name, what comes with it, how much Mira prefers it."""
     replies: list[tuple[str, float]] = field(default_factory=list)
     """Cards the opponent may answer with and how often that came up."""
     reply_damage: float = 0

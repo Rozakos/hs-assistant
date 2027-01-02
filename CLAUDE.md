@@ -207,6 +207,14 @@ Rules that keep it honest:
   chance to win from .72 to .65. Slots the trained layout lists as unused must stay 0.
 - The review compares the move sent (`powerlog` event `sent`) with the last search
   *before* the state changes. A move the search never looked at counts as unknown.
+- Quests and timed auras sit in the SECRET zone without being secrets: use
+  `state.secrets()` / `state.quests()`, never the zone.
+- A choice is announced seconds before its cards appear; draw only once
+  `state.choice_shown` is set (`ChoiceCardMgr … BEGIN`).
+- Placing a minion in the simulator sets off what entering play does, so Coach.cs
+  places the whole board first and writes the numbers afterwards.
+- Hearthstone fills the window height at every shape; a window narrower than 16:9
+  loses the sides. Measure offsets in window heights from the centre.
 - With `mira_device` "auto", two Python processes that open the GPU in the same
   second can make one fall back to the processor.
 

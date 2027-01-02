@@ -230,6 +230,11 @@ def main(out: Path) -> None:
     ui.root.geometry("380x760+600+20")
     shot("14-mira-narrow")
     ui.root.geometry("460x1000+600+20")
+    ui.set_plan(Plan(source="mira", for_turn=13,
+                     steps=[Step("pick", "Azure Drake", "", "With Persisting Horror, card 2 of 3")],
+                     choices=[("Mana Wyrm", "Well Rested", .31), ("Azure Drake", "Persisting Horror", .6),
+                              ("Water Elemental", "", .09)]), db.by_name)
+    shot("16-mira-choice")
     ui.set_status("Game lost", "bad")
     ui.set_plan(Plan(
         source="review", summary="Your costliest moves (23 moves checked)",

@@ -292,6 +292,8 @@ class GameState:
         self._name_to_player: dict[str, int] = {}
         self._options: dict[int, Option] | None = None
         self._choice: Event | None = None
+        self.choice_shown = False
+        """The cards to choose from are on screen, not just announced."""
         self._swapping = False
         self.plays: list[tuple[int, int, int]] = []
         """(turn, player, entity) of every card either side has played."""
@@ -367,10 +369,14 @@ class GameState:
         offered = [self.entities.get(ref.entity_id) for ref in event.choices]
         ours = offered and all(e is not None and e.controller == self.local_player_id for e in offered)
         self._choice = event if ours and self.is_local_turn() else None
+        self.choice_shown = False
 
     def _on_sent(self, event: Event) -> None:
         """Our move is on its way: apply() has already dropped the old list."""
         self.moves_made += 1
+
+    def _on_choice_shown(self, event: Event) -> None:
+        self.choice_shown = self._choice is not None and self._choice.entity_id == event.entity_id
 
     def _on_chosen(self, event: Event) -> None:
         if self._choice is not None and self._choice.entity_id == event.entity_id:
@@ -758,7 +764,7 @@ class GameState:
             "opp_attack": (their_weapon.attack if their_weapon else 0) + sum(
                 m.attack for m in self.board(them) if not m.dormant and not m.frozen
             ),
-            "opp_secrets": len(self._entities_in(ZONE_SECRET, them)),
+            "opp_secrets": len(self.secrets(them)),
             "turn": self.turn,
             "your_turn": self.is_local_turn(),
             "my_class": self.hero_class(me), "opp_class": self.hero_class(them),
@@ -767,7 +773,13 @@ class GameState:
         }
 
     def secrets(self, player_id: int | None) -> list[Card | None]:
-        return [self.card_for(e) for e in self._entities_in(ZONE_SECRET, player_id)]
+        """Secrets only. Quests and auras share the zone, but everyone can read those."""
+        cards = [(e, self.card_for(e)) for e in self._entities_in(ZONE_SECRET, player_id)]
+        return [card for e, card in cards if card is None or e.int_tag("SECRET") or "SECRET" in card.mechanics]
+
+    def quests(self, player_id: int | None) -> list[Entity]:
+        """Quests, and the auras and objectives that count turns the same way."""
+        return [e for e in self._entities_in(ZONE_SECRET, player_id) if e.card_id and e.int_tag("QUEST_PROGRESS_TOTAL")]
 
     def hero_power(self, player_id: int | None) -> tuple[Card | None, int, bool]:
         """(card, cost, already used this turn) for a player's hero power.

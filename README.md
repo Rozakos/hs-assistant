@@ -127,7 +127,7 @@ answers and no review. This requires the HearthMagician checkout changed as
 `tools/hearthmagician/README.md` says. Build `exp/Experiment.csproj` in Release
 with output `exp/bin/Coach` using the SDK at `%USERPROFILE%\.dotnet\hearthmagician`.
 The assistant checks the result against the current position before displaying it.
-Search skips weapons, secrets, locations, unmatched
+Search skips weapons, secrets, locations (quests and auras are fine), unmatched
 deck counts and positions whose tracked actions cannot be reproduced. Reconstructed
 positions approximate history, buffs and hidden information. The simulator uses
 class-matched deck templates and the tracked remaining cards. One worker process
@@ -139,7 +139,8 @@ changes. See `state/app.log` for results and failures.
 
 Marks on the game: a green ring on what to use, a gold arrow and ring on the
 target, the card's place in hand, and PLAY when there is nothing to aim at.
-PICK marks the card to take from a Discover. A green bar between your minions is
+On a Discover or other "pick one" screen, a gold frame and PICK mark the card to
+take, and every card shows how much Mira prefers it. A green bar between your minions is
 where a new one goes. `python tools/preview_marks.py DIR`
 renders the marks over a sketch of the board.
 

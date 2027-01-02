@@ -5,7 +5,7 @@ card physically sits. This module converts a card's index into pixels so the
 in-game overlay can mark it.
 
 Everything is expressed as a fraction of the **render area**, not the window.
-Hearthstone draws at 16:9 and pillarboxes the remainder, so on an ultrawide the
+Hearthstone draws at 16:9 and fills the height, so on an ultrawide the
 window is much wider than the picture -- measuring against the window would put
 every mark off by half the bar width.
 
@@ -44,20 +44,14 @@ class Rect:
 def render_rect(width: int, height: int) -> Rect:
     """The 16:9 area Hearthstone actually draws into, centred in the window.
 
-    A window wider than 16:9 gets vertical pillarbox bars; a taller one gets
-    horizontal letterbox bars. Either way the picture is centred.
+    The height always fills. A window wider than 16:9 gets bars left and right; a
+    narrower one cuts the sides off (seen at 1.58), so left can be below zero.
     """
     if width <= 0 or height <= 0:
         return Rect(0, 0, max(width, 1), max(height, 1))
 
-    if width / height > ASPECT:
-        # Too wide: full height, bars left and right.
-        render_w = round(height * ASPECT)
-        return Rect((width - render_w) // 2, 0, render_w, height)
-
-    # Too tall (or exact): full width, bars top and bottom.
-    render_h = round(width / ASPECT)
-    return Rect(0, (height - render_h) // 2, width, render_h)
+    render_w = round(height * ASPECT)
+    return Rect((width - render_w) // 2, 0, render_w, height)
 
 
 # --- mulligan ---------------------------------------------------------------
@@ -155,6 +149,20 @@ def hand_mark_radius(width: int, height: int) -> int:
     return max(12, round(render_rect(width, height).width * HAND_RADIUS))
 
 
+# --- choices ----------------------------------------------------------------
+#
+# Measured on a live Discover with three cards, in render heights. Four cards are
+# drawn smaller to fit; their pitch is an estimate.
+
+CHOICE_Y = .410
+CHOICE_PITCH = .381
+CHOICE_HALF_W, CHOICE_HALF_H = .168, .209
+
+
+def choice_pitch(count: int) -> float:
+    return CHOICE_PITCH * min(1, 3 / count)
+
+
 def move_point(zone: int, slot: int, count: int, width: int, height: int):
     """Mira token to client pixels. Offsets are in render-area heights."""
     rect = render_rect(width, height)
@@ -175,8 +183,7 @@ def move_point(zone: int, slot: int, count: int, width: int, height: int):
         x = (slot - (count - 1) / 2) * .135
         y = .545 if zone == 4 else .369
     elif zone == 8:
-        # A Discover spreads like the mulligan. Four cards still fit at this pitch.
-        return mulligan_card_centres(count, width, height)[slot]
+        x, y = (slot - (count - 1) / 2) * choice_pitch(count), CHOICE_Y
     else:
         return None
     return round(centre + x * rect.height), round(rect.top + y * rect.height)

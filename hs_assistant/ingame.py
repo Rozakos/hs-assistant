@@ -163,6 +163,39 @@ class InGameOverlay:
         self.draw_move(source, target, width, height, place)
         self._reveal()
 
+    def show_choice(self, shares, best):
+        """Name the card to take, with how much each offered card is preferred."""
+        game = _user32.FindWindowW(None, "Hearthstone")
+        if not game or _user32.GetForegroundWindow() != game or not self._follow_game():
+            self.hide()
+            return
+        if not self._begin("choice", tuple(shares), best):
+            return
+        self.draw_choice(shares, best, self._region["width"], self._region["height"])
+        self._reveal()
+
+    def draw_choice(self, shares, best, width, height):
+        """A frame around the best card, and a tag on top of every card."""
+        unit = geometry.render_rect(width, height).height
+        size = geometry.choice_pitch(len(shares)) / geometry.CHOICE_PITCH * unit
+        half_w, half_h = geometry.CHOICE_HALF_W * size, geometry.CHOICE_HALF_H * size
+        gold, stroke = "#ffcb48", max(4, round(.008 * unit))
+        for slot, share in enumerate(shares):
+            x, y = geometry.move_point(8, slot, len(shares), width, height)
+            top, pick = y - half_h, slot == best
+            if pick:
+                # Gold: the game already gives every card you can take a green glow.
+                box = x - half_w, top, x + half_w, y + half_h
+                self.canvas.create_rectangle(*box, outline=SHADOW, width=stroke + 8)
+                self.canvas.create_rectangle(*box, outline=gold, width=stroke)
+            text = f"PICK  {share:.0%}" if pick else f"{share:.0%}"
+            tag_w, tag_h = (.100 if pick else .045) * size, (.026 if pick else .020) * size
+            self.canvas.create_rectangle(x - tag_w, top - tag_h, x + tag_w, top + tag_h,
+                                         fill=gold if pick else theme.BG_PANEL,
+                                         outline=SHADOW if pick else theme.FG_DIM, width=3 if pick else 2)
+            self.canvas.create_text(x, top, text=text, fill=SHADOW if pick else theme.FG,
+                                    font=("Segoe UI", -round((.034 if pick else .026) * size), "bold"))
+
     def draw_move(self, source, target, width, height, place=None):
         """The picture itself, for a client area of this size."""
         start = geometry.move_point(*source, width, height)
@@ -198,21 +231,21 @@ class InGameOverlay:
             self.canvas.create_polygon(x-head, y+half+head, x+head, y+half+head, x, y+half-head//2,
                                        fill=mint, outline=SHADOW, width=2)
         ring(start, radius, mint)
-        if source[0] in (3, 4, 8):
+        if source[0] in (3, 4):
             x, y = start
             y -= radius
             badge = max(12, round(15*scale))
             self.canvas.create_oval(x-badge, y-badge, x+badge, y+badge, fill=mint, outline=SHADOW, width=2)
             self.canvas.create_text(x, y, text=str(source[1]+1), fill=SHADOW,
                                     font=("Segoe UI", -badge-3, "bold"))
-            if source[0] in (3, 8) and not end:
+            if source[0] == 3 and not end:
                 # Nothing to aim at. A word, because an arrow from the middle
                 # of the hand would end on your own hero and read as a target.
                 y -= badge + round(28*scale)
                 half_w, half_h = round(52*scale), round(20*scale)
                 self.canvas.create_rectangle(x-half_w, y-half_h, x+half_w, y+half_h,
                                              fill=gold, outline=SHADOW, width=3)
-                self.canvas.create_text(x, y, text="PICK" if source[0] == 8 else "PLAY", fill=SHADOW,
+                self.canvas.create_text(x, y, text="PLAY", fill=SHADOW,
                                         font=("Segoe UI", -round(28*scale), "bold"))
 
     def show_mulligan(self, verdicts: list[bool]) -> None:
