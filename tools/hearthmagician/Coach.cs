@@ -13,7 +13,9 @@ internal static partial class TurnValueExperiment
     private record CoachMove(int ActionType, int SourceTokenIdx, int TargetTokenIdx, int ChooseOne);
     private record CoachBoard(long Id, int Turn, string[] Classes, CoachToken[] Tokens, string[] Remaining,
         int EnemyDeck, int Played, CoachMove[] Actions, bool First = true, CoachPlay[] Plays = null, CoachQuest[] Quests = null,
-        bool Dump = false);
+        CoachWeapon[] Weapons = null, CoachShuffled[] Shuffled = null, bool Dump = false);
+    private record CoachWeapon(string Card, int Attack, int Durability, bool Own);
+    private record CoachShuffled(string Maker, int Count);
     // A quest, timed aura or objective: each counts its progress up to a total.
     private record CoachQuest(string Card, int Progress, int Total, bool Own, bool Used);
     private record CoachPlay(string Card, int Turn, bool Own, bool Original);
@@ -105,6 +107,24 @@ internal static partial class TurnValueExperiment
         }
     }
 
+    // Cards shuffled into our deck during the match, which we have not seen. A spell that did it does it again, so the
+    // right kind of card comes back; anything else gets a plain minion, to keep the draws and the fatigue right.
+    private static void CoachShuffle(Game game, CoachShuffled added)
+    {
+        var deck = game.Player1.DeckZone;
+        var before = deck.ToHashSet();
+        if (TryCard(added.Maker) is { Type: CardType.SPELL, Power.PowerTask: { } task } card && added.Maker == "CATA_136")
+        {
+            for (int i = 0; i < 6 && deck.Count - before.Count < added.Count; i++)
+                task.Process(game, game.Player1, Entity.FromCard(game.Player1, card), null, new TaskStack());
+            game.ProcessTasks();
+        }
+        foreach (var extra in deck.Where(c => !before.Contains(c)).Skip(added.Count).ToArray())
+            game.Player1.SetasideZone.Add(deck.Remove(extra));
+        for (int i = deck.Count - before.Count; i < added.Count; i++)
+            Entity.FromCard(game.Player1, Cards.FromId("CS2_182"), zone: deck);
+    }
+
     private static CoachReply CoachSearch(CoachBoard board, PlaySession session, ExperimentMeta meta)
     {
         var own = session.AiDeck;
@@ -135,6 +155,7 @@ internal static partial class TurnValueExperiment
         var rng = new Random(session.Seed);
         foreach (var id in board.Remaining.OrderBy(_ => rng.Next()))
             Entity.FromCard(game.Player1, Cards.FromId(id), zone: game.Player1.DeckZone);
+        foreach (var added in board.Shuffled ?? []) CoachShuffle(game, added);
         // Only counts are public. The fair search samples replies with the prediction head.
         int enemyHand = (int)Math.Round(board.Tokens[1].Attrs[14] * 10);
         for (int i = 0; i < board.EnemyDeck + enemyHand; i++)
@@ -173,10 +194,20 @@ internal static partial class TurnValueExperiment
                 p.BaseMana = Stat(12);
                 p.UsedMana = Math.Max(0, Stat(12) - Stat(11));
                 p.TemporaryMana = Math.Max(0, Stat(11) - Stat(12));
-                // Attack from a Hero Power or a card, this turn only. Python declines positions with a weapon.
+                int swing = Stat(3);
+                if ((board.Weapons ?? []).FirstOrDefault(w => w.Own == (p == game.Player1)) is { } held)
+                {
+                    if (TryCard(held.Card) is not { } card || Entity.FromCard(p, card) is not Weapon weapon)
+                        return new(-1, -1, "skip", "weapon " + held.Card);
+                    p.Hero.AddWeapon(weapon);
+                    weapon.AttackDamage = held.Attack;
+                    weapon.Durability = held.Durability;
+                    swing -= held.Attack;
+                }
                 if (p == game.Player1 && Stat(3) > 0)
                 {
-                    SabberStoneCore.Enchants.Effects.Attack_N(Stat(3)).ApplyTo(p.Hero, true);
+                    // More than the weapon: from a Hero Power or a card, this turn only.
+                    if (swing > 0) SabberStoneCore.Enchants.Effects.Attack_N(swing).ApplyTo(p.Hero, true);
                     p.Hero.IsExhausted = !Flag(6);  // it has attacked already
                 }
             }

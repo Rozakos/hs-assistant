@@ -436,3 +436,20 @@ def test_a_choice_counts_as_shown_only_when_the_cards_appear():
             state.apply(event)
         assert state.choice_shown == shown
     assert state.choice
+
+
+def test_cards_shuffled_in_are_not_from_the_deck_list():
+    game = Game()
+    game.entity(80, 1, 0, "DECK")
+    game.start().format_type = "FT_STANDARD"
+    for ident in (90, 91, 92):
+        game.entity(ident, 1, 0, "DECK")
+        game.tag(ident, "DISPLAYED_CREATOR", 30)
+    game.hand(30, 3, 1)
+    game.tag(30, "COST", 1)
+    assert game.state.shuffled_in(1) == {"T_3": 3}
+    # One of them is drawn: it must not count against the deck list.
+    game.power("SHOW_ENTITY - Updating Entity=90 CardID=T_5", "    tag=ZONE value=HAND")
+    game.tag(90, "COST", 4)
+    assert game.state.shuffled_in(1) == {"T_3": 2}
+    assert "T_5" not in game.state.drawn_from_deck(1)

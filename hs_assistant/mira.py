@@ -762,9 +762,11 @@ def _moves(state, deck, options, dense, tokens, pointers, labels, points):
     sample = _sample(state, deck, dense, tokens, actions)
     result = Decision(sample, steps, list(pointers), points, names=[labels[e] for e in pointers])
     # Decline search where the snapshot cannot reproduce major public effects.
-    if (len(actions) > 1 and sum(remaining.values()) == state.deck_count(me)
+    extra = state.shuffled_in(me)
+    weapons = [(p, state.weapon(p)) for p in players]
+    if (len(actions) > 1 and sum(remaining.values()) + sum(extra.values()) == state.deck_count(me)
             and all(n >= 0 for n in remaining.values())
-            and all(not state.weapon(p) for p in players)
+            and all(weapon is None or weapon.card for _, weapon in weapons)
             and all(e.int_tag("QUEST_PROGRESS_TOTAL") for e in state.entities.values() if e.zone == "SECRET")
             and not any(e.card_type == "LOCATION" and e.zone == "PLAY" for e in state.entities.values())):
         result.search = dict(
@@ -774,6 +776,9 @@ def _moves(state, deck, options, dense, tokens, pointers, labels, points):
             Plays=[dict(Card=model_id(state.entities[i].card_id), Turn=turn, Own=who == me, Original=state.entities[i].original)
                    for turn, who, i in state.plays if i in state.entities and state.entities[i].card_id
                    and turn < state.turn],
+            Shuffled=[dict(Maker=model_id(card), Count=n) for card, n in extra.items()],
+            Weapons=[dict(Card=model_id(w.card.card_id), Attack=w.attack, Durability=w.durability, Own=p == me)
+                     for p, w in weapons if w],
             Quests=[dict(Card=model_id(e.card_id), Progress=e.int_tag("QUEST_PROGRESS"),
                          Total=e.int_tag("QUEST_PROGRESS_TOTAL"), Own=p == me,
                          Used=bool(e.int_tag("EXHAUSTED"))) for p in players for e in state.quests(p)],

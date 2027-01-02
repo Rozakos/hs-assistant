@@ -46,6 +46,11 @@ class Entity:
     original: bool = False
     """In a deck when the game began, so it belongs to the decklist. Copies
     shuffled in later are from_deck but not original."""
+
+    @property
+    def added(self) -> int:
+        """The entity that made this card during the match, or 0 for a card of the deck list."""
+        return 0 if self.original else self.int_tag("DISPLAYED_CREATOR") or self.int_tag("CREATOR")
     base_card_id: str = ""
     """What it was before the game transformed it."""
     hand_turn: int = 0
@@ -904,10 +909,20 @@ class GameState:
             e.card_id
             for e in self.entities.values()
             if e.from_deck
+            and not e.added
             and e.controller == player_id
             and e.card_id
             and e.zone in OUT_OF_DECK_ZONES
         ]
+
+    def shuffled_in(self, player_id: int | None) -> Counter[str]:
+        """Cards now in a deck that were not in its list, by the card that put them there."""
+        makers = Counter()
+        for entity in self._entities_in(ZONE_DECK, player_id):
+            if entity.added:
+                maker = self.entities.get(entity.added)
+                makers[maker.card_id if maker else ""] += 1
+        return makers
 
     def _opponent_cards_in(self, zones: set[str]) -> list[Card]:
         opponent = self.opponent_player_id
