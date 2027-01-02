@@ -156,7 +156,8 @@ def hand_mark_radius(width: int, height: int) -> int:
 
 
 def move_point(zone: int, slot: int, count: int, width: int, height: int):
-    """Mira token to client pixels. The board scales with client height."""
+    """Mira token to client pixels. Offsets are in render-area heights."""
+    rect = render_rect(width, height)
     centre = width / 2
     fixed = {1: (0, .76), 2: (0, .18), 6: (.166, .76), 7: (.16, .21)}
     if zone == 0:  # End Turn
@@ -175,4 +176,4 @@ def move_point(zone: int, slot: int, count: int, width: int, height: int):
         y = .545 if zone == 4 else .369
     else:
         return None
-    return round(centre + x * height), round(y * height)
+    return round(centre + x * rect.height), round(rect.top + y * rect.height)

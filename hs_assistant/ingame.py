@@ -160,9 +160,16 @@ class InGameOverlay:
             return
         if not self._begin("move", source, target):
             return
-        scale = height / 1080
-        stroke = max(3, round(4 * scale))
-        radius = round((29 if source[0] == 3 else 62) * scale)
+        self.draw_move(source, target, width, height)
+        self._reveal()
+
+    def draw_move(self, source, target, width, height):
+        """The picture itself, for a client area of this size."""
+        start = geometry.move_point(*source, width, height)
+        end = geometry.move_point(*target, width, height) if target else None
+        scale = geometry.render_rect(width, height).height / 1080
+        stroke = max(4, round(6 * scale))
+        radius = round({3: 29, 6: 52, 7: 52}.get(source[0], 62) * scale)
         aim = round(60 * scale)
         mint, gold = "#49ffba", "#ffcb48"
 
@@ -191,7 +198,15 @@ class InGameOverlay:
             self.canvas.create_oval(x-badge, y-badge, x+badge, y+badge, fill=mint, outline=SHADOW, width=2)
             self.canvas.create_text(x, y, text=str(source[1]+1), fill=SHADOW,
                                     font=("Segoe UI", -badge-3, "bold"))
-        self._reveal()
+            if source[0] == 3 and not end:
+                # Nothing to aim at. A word, because an arrow from the middle
+                # of the hand would end on your own hero and read as a target.
+                y -= badge + round(28*scale)
+                half_w, half_h = round(52*scale), round(20*scale)
+                self.canvas.create_rectangle(x-half_w, y-half_h, x+half_w, y+half_h,
+                                             fill=gold, outline=SHADOW, width=3)
+                self.canvas.create_text(x, y, text="PLAY", fill=SHADOW,
+                                        font=("Segoe UI", -round(28*scale), "bold"))
 
     def show_mulligan(self, verdicts: list[bool]) -> None:
         """Mark each offered card: True = keep (green ✓), False = toss (red ✕).

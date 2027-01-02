@@ -11,35 +11,41 @@ internal static partial class TurnValueExperiment
     // Local stdin only. A new search and trace for each observed position.
     private record CoachToken(string CardId, int Zone, double[] Attrs, int Age, int Attacks);
     private record CoachMove(int ActionType, int SourceTokenIdx, int TargetTokenIdx);
-    private record CoachBoard(int Turn, string[] Classes, CoachToken[] Tokens, string[] Remaining,
+    private record CoachBoard(long Id, int Turn, string[] Classes, CoachToken[] Tokens, string[] Remaining,
         int EnemyDeck, int Played, CoachMove[] Actions);
 
     private static int CoachLoop(ImportedDeck[] decks, ExperimentMeta meta,
         Func<string, string, int, string, PlaySession> start)
     {
+        // One answer line per request line, carrying the request's id (-1 if unreadable).
         while (Console.ReadLine() is { } line)
         {
+            long id = -1;
             try
             {
                 var board = JsonSerializer.Deserialize<CoachBoard>(line);
+                id = board.Id;
                 ImportedDeck Pick(int side) => decks.First(d =>
                     d.Hero.Class.ToString().Equals(board.Classes[side], StringComparison.OrdinalIgnoreCase));
                 var own = Pick(0);
                 var enemy = Pick(1);
                 var session = start(enemy.Label, own.Label, 2, "legend");
                 var result = CoachSearch(board, session, meta);
-                Console.WriteLine("COACH " + JsonSerializer.Serialize(result));
+                Console.WriteLine("COACH " + JsonSerializer.Serialize(
+                    new { id, result.index, result.position, result.mode }));
             }
             catch (Exception e)
             {
                 Console.Error.WriteLine(e);
-                Console.WriteLine("COACH null");
+                Console.WriteLine("COACH " + JsonSerializer.Serialize(new { id, error = e.Message }));
             }
         }
         return 0;
     }
 
-    private static object CoachSearch(CoachBoard board, PlaySession session, ExperimentMeta meta)
+    private record CoachReply(int index, int position, string mode);
+
+    private static CoachReply CoachSearch(CoachBoard board, PlaySession session, ExperimentMeta meta)
     {
         var own = session.AiDeck;
         var enemy = session.HumanDeck;
@@ -132,10 +138,11 @@ internal static partial class TurnValueExperiment
                 x.SourceTokenIdx == a.SourceTokenIdx && x.TargetTokenIdx == a.TargetTokenIdx);
         }
         var legal = Legal(game, 0).Where(t => Index(t) >= 0).ToList();
-        if (legal.Select(Index).Distinct().Count() != board.Actions.Length) return null;
+        // index -1: the simulator cannot reproduce every move the game offers.
+        if (legal.Select(Index).Distinct().Count() != board.Actions.Length) return new(-1, -1, "skip");
         session.Trace.BeforeDecision(game);
         var chosen = session.Ai.Choose(game, legal, false);
-        return new { index = Index(chosen), position = (chosen as PlayCardTask)?.ZonePosition ?? -1,
-                     mode = session.Ai.LastDecision.Kind };
+        return new(Index(chosen), (chosen as PlayCardTask)?.ZonePosition ?? -1,
+                   session.Ai.LastDecision.Kind.ToString());
     }
 }

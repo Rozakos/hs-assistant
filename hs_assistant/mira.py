@@ -5,6 +5,9 @@ One decision contains plain values so inference never reads a changing GameState
 """
 import hashlib
 import json
+import logging
+import queue
+import re
 import subprocess
 import sys
 import threading
@@ -15,6 +18,7 @@ from types import SimpleNamespace
 
 from .plan import Plan, Step
 
+log = logging.getLogger(__name__)
 
 CHECKSUM = "ca867a5a6c9a1360072ed18a6ecc2640512b0b5570cde7432cdb9fe0dcd30376"
 CLASSES = "WARRIOR SHAMAN DEATHKNIGHT MAGE PRIEST PALADIN HUNTER ROGUE WARLOCK DEMONHUNTER DRUID".split()
@@ -23,6 +27,22 @@ BASIC_POWERS = dict(zip(
     (f"HERO_{i:02}bp" for i in range(1, 10)),
     "CS2_102 CS2_049 CS2_083b CS2_101 DS1h_292 CS2_017 CS2_056 CS2_034 CS1h_001".split(),
 ))
+# Hero and hero power skins (HERO_08c, HERO_09aqhp, CS1h_001_H1) play as the basic card.
+SKIN_RE = re.compile(r"^(HERO_\d\d)[a-z]*?(?:(?:bp|hp)(\d?))?$")
+LEGACY_SKIN_RE = re.compile(r"^((?:CS2|CS1h|DS1h)_\w+?)_H\d+$")
+
+
+def model_id(card_id):
+    """The ID the simulator and the network know a card by."""
+    if match := LEGACY_SKIN_RE.match(card_id):
+        return match[1]
+    match = SKIN_RE.match(card_id)
+    if not match:
+        return card_id
+    hero, upgraded = match[1], match[2]
+    if upgraded is None:  # the hero itself
+        return hero
+    return BASIC_POWERS.get(hero + "bp", hero + "bp") if not upgraded else f"{hero}bp{upgraded}"
 
 
 @dataclass
@@ -31,20 +51,18 @@ class Decision:
     steps: list[Step]
     # Entity IDs disambiguate copies even when their features are identical.
     entities: list[int]
+    # Where each token is drawn: (zone, position, count), which on the board
+    # counts locations, unlike the slot the network is told.
+    points: list[tuple[int, int, int]]
     search: dict | None = None
 
     def plan(self, index):
-        plan = Plan(summary="Mira’s next move", steps=[self.steps[index]],
+        plan = Plan(steps=[self.steps[index]],
                     for_turn=self.sample["State"]["Turn"], source="mira")
-        tokens = self.sample["State"]["Tokens"]
         action = self.sample["Actions"][index]
 
         def point(pointer):
-            if pointer < 1:
-                return None
-            token = tokens[pointer-1]
-            zone = token["Zone"]
-            return zone, token["Slot"], sum(t["Zone"] == zone for t in tokens)
+            return self.points[pointer-1] if pointer >= 1 else None
 
         source = (0, 0, 1) if action["ActionType"] == 5 else point(action["SourceTokenIdx"])
         plan._move = source, point(action["TargetTokenIdx"])
@@ -66,14 +84,24 @@ def decision(state, deck=None):
 
     dense = [0.] * 128
     dense[1] = min(state.turn, 30) / 10
-    tokens, pointers, labels = [], {}, {}
+    tokens, pointers, labels, points = [], {}, {}, []
+
+    # Minions and locations share one row on screen.
+    rows = [sorted((e for e in state._entities_in("PLAY", p) if e.card_type in ("MINION", "LOCATION")),
+                   key=lambda e: e.int_tag("ZONE_POSITION", 99)) for p in players]
+    places = {e.entity_id: (place, len(row)) for row in rows for place, e in enumerate(row)}
 
     def add(entity, zone, slot, label):
         attrs = [0.] * 56
-        card_id = BASIC_POWERS.get(entity.card_id, entity.card_id)
+        card_id = model_id(entity.card_id)
         if zone == 3 and ("_COIN" in card_id or card_id.startswith("COIN_")):
             card_id = "GAME_005"
         tokens.append(dict(CardId=card_id, Zone=zone, Slot=slot, Attrs=attrs))
+        place = places.get(entity.entity_id)
+        if zone in (4, 5) and place:
+            points.append((zone, *place))
+        else:
+            points.append((zone, slot, state.hand_size(me) if zone == 3 else 1))
         pointers[entity.entity_id] = len(tokens)  # 1-based, CLS occupies index zero
         labels[entity.entity_id] = label
         return attrs
@@ -145,6 +173,23 @@ def decision(state, deck=None):
                 dense[30] += attrs[24]*4/5
                 dense[31 if unit.can_attack_face else 29] += unit.attack*attrs[24]*4/5
 
+    for side, row in enumerate(rows):
+        slot = len(boards[side])  # the simulator lists locations after minions
+        for entity in (e for e in row if e.card_type == "LOCATION"):
+            card = state.card_for(entity)
+            attrs = add(entity, 4 + side, slot, card.name if card else "Location")
+            health = entity.int_tag("HEALTH")
+            attrs[1] = (health - entity.int_tag("DAMAGE"))/10
+            attrs[15] = health/10
+            attrs[20] = min(15, entity.int_tag("COST", (card.cost if card else 0) or 0))/10
+            attrs[21] = entity.int_tag("EXHAUSTED")
+            slot += 1
+        if any(e.card_type == "LOCATION" for e in row):
+            # Layout 8+: once a location is in the row, the slot also says where each one stands.
+            for e in row:
+                token = tokens[pointers[e.entity_id]-1]
+                token["Slot"] += 8 * (places[e.entity_id][0] + 1)
+
     for side, player in enumerate(players):
         for entity in state._entities_in("PLAY", player):
             if entity.card_type != "HERO_POWER":
@@ -165,25 +210,31 @@ def decision(state, deck=None):
             continue
         zone = tokens[pointers[source]-1]["Zone"]
         kind = {1: 2, 3: 0, 4: 1, 6: 3}.get(zone)
+        location = entity.card_type == "LOCATION" and entity.zone == "PLAY"
+        if location:
+            kind = 8
         if kind is None or (kind in (1, 2) and not option.targets):
             continue
         card = state.card_for(entity)
-        if card and "CHOOSE_ONE" in card.mechanics and kind == 0:
+        if card and "CHOOSE_ONE" in card.mechanics and kind in (0, 3):
             continue
-        for target in option.targets if option.has_target_list else [None]:
+        targets = option.targets if option.has_target_list else [None]
+        # A minion whose battlecry has nothing to hit is still playable.
+        if not targets and kind == 0 and entity.card_type != "SPELL":
+            targets = [None]
+        for target in targets:
             if target is not None and target not in pointers:
                 continue
             dest = pointers.get(target, -1)
             target_name = labels.get(target, "")
-            if dest > 2:
-                token = tokens[dest-1]
-                owner = "your" if token["Zone"] == 4 else "enemy"
-                target_name = f"{owner} {target_name} #{token['Slot']+1}"
+            if dest > 2 and points[dest-1][0] in (4, 5):
+                owner = "your" if points[dest-1][0] == 4 else "enemy"
+                target_name = f"{owner} {target_name} #{points[dest-1][1]+1}"
             note = ""
             if zone in (3, 4):
-                position = tokens[pointers[source]-1]["Slot"] + 1
+                position = points[pointers[source]-1][1] + 1
                 note = f"Hand #{position}" if zone == 3 else f"Board #{position}"
-            steps.append(Step(("play", "attack", "attack", "hero_power")[kind],
+            steps.append(Step("play" if location else ("play", "attack", "attack", "hero_power")[kind],
                               labels[source], target_name, note))
             actions.append(dict(ActionType=kind, SourceTokenIdx=pointers[source], TargetTokenIdx=dest,
                                 SourceCardId=tokens[pointers[source]-1]["CardId"],
@@ -203,7 +254,7 @@ def decision(state, deck=None):
     sample = dict(State=dict(Turn=state.turn, Dense128=dense, Tokens=tokens, OwnDeck=_counts(remaining),
                              OppPlayed=_counts(c.card_id for c in state.opponent_revealed_cards())),
                   Actions=actions)
-    result = Decision(sample, steps, list(pointers))
+    result = Decision(sample, steps, list(pointers), points)
     # Decline search where the snapshot cannot reproduce major public effects.
     if (len(actions) > 1 and sum(remaining.values()) == state.deck_count(me)
             and all(n >= 0 for n in remaining.values())
@@ -284,49 +335,189 @@ class Policy:
 
 
 class SearchWorker:
-    """Keep the simulator warm. Each input line creates an independent game."""
+    """Keep the simulator warm. Each input line creates an independent game.
+
+    One request is outstanding at a time and carries an id the worker repeats.
+    A process that is late, confused or dead is killed and replaced.
+    """
+
+    TIMEOUT = 15.
+    FIRST_TIMEOUT = 45.  # a new process also has to start .NET and read the decks
 
     def __init__(self, command, cwd):
         self.command = command
         self.cwd = cwd
         self.process = None
+        self.closed = False
+        self._lock = threading.Lock()
+        self._ident = 0
+        self._fresh = True
+
+    def kill(self):
+        """Stop for good. Safe from any thread; unblocks a running choose()."""
+        with self._lock:
+            self.closed = True
+            if self.process is not None:
+                self.process.kill()
 
     def close(self):
-        if self.process is not None:
-            with self.process as process:
-                if process.poll() is None:
-                    process.kill()
-            self.process = None
+        """Reap the process. Only from the thread that calls choose()."""
+        with self._lock:
+            process, self.process = self.process, None
+        if process is None:
+            return
+        process.kill()
+        for pipe in (process.stdin, process.stdout):
+            try:
+                pipe.close()
+            except OSError:
+                pass  # unsent input to a dead process
+        process.wait()
 
-    def choose(self, request):
-        if self.process is None or self.process.poll() is not None:
-            self.close()
+    def _start(self):
+        if self.process is not None and self.process.poll() is None:
+            return self.process
+        self.close()
+        with self._lock:
+            if self.closed:
+                raise RuntimeError("Legend worker is closed")
             self.process = subprocess.Popen(
                 self.command, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        process = self.process
-        # A timed-out process must never deliver its answer to the next position.
-        timer = threading.Timer(15, process.kill)
+            self._fresh = True
+            return self.process
+
+    def choose(self, request):
+        """The searched move, or None when the simulator cannot judge this position."""
+        process = self._start()
+        self._ident += 1
+        limit = self.FIRST_TIMEOUT if self._fresh else self.TIMEOUT
+        expired = threading.Event()
+
+        def expire():
+            expired.set()
+            process.kill()
+
+        timer = threading.Timer(limit, expire)
+        timer.daemon = True
         timer.start()
         try:
-            process.stdin.write(json.dumps(request.search) + "\n")
+            process.stdin.write(json.dumps(dict(request.search, Id=self._ident)) + "\n")
             process.stdin.flush()
-            diagnostic = ""
-            for line in process.stdout:
-                if line.startswith("COACH "):
-                    move = json.loads(line[6:])
-                    if move and 0 <= move["index"] < len(request.steps) and move["mode"] in ("search", "lethal"):
-                        return move
-                    if move is None and diagnostic:
-                        raise RuntimeError(diagnostic)
-                    return None
-                if not line.startswith("AUTOSTONE_DECKS"):
-                    diagnostic = (diagnostic + line)[:750]
-            raise RuntimeError(diagnostic or "Legend worker stopped or exceeded 15 seconds")
-        except Exception:
+            move = self._read(process, len(request.steps))
+            self._fresh = False
+            return move
+        except Exception as exc:
+            timer.cancel()
             self.close()
+            if expired.is_set():
+                raise TimeoutError(f"Legend search exceeded {limit:g} seconds") from exc
             raise
         finally:
             timer.cancel()
             timer.join()
+            if expired.is_set():
+                self.close()  # never give a killed process another position
+
+    def _read(self, process, count):
+        diagnostic = ""
+        for line in process.stdout:
+            if not line.startswith("COACH "):
+                if not line.startswith("AUTOSTONE_DECKS"):
+                    diagnostic = (diagnostic + line)[-750:]
+                continue
+            reply = json.loads(line[6:])
+            if not isinstance(reply, dict) or "id" not in reply:
+                raise RuntimeError("Coach.cs is out of date: rebuild exp/bin/Coach")
+            if reply["id"] not in (self._ident, -1):
+                continue  # answers an earlier position
+            if reply.get("error"):
+                raise RuntimeError(f"Legend worker: {reply['error']}")
+            index = reply.get("index")
+            if (isinstance(index, int) and 0 <= index < count
+                    and reply.get("mode") in ("search", "lethal")):
+                return reply
+            return None
+        raise RuntimeError(diagnostic or "Legend worker stopped")
+
+
+class Legend:
+    """Runs searches on one thread, newest position only.
+
+    `results` receives (ticket, game, request, move); move is None on failure.
+    """
+
+    RESTART_SERVER_AFTER = 2
+    GIVE_UP_AFTER = 5
+
+    def __init__(self, open_server, results):
+        self.open_server = open_server
+        self.results = results
+        self.jobs = queue.SimpleQueue()
+        self.closed = False
+        self.dead = False
+        self.worker = None
+        # Not a daemon: leaving the server context is what stops its process.
+        self.thread = threading.Thread(target=self._run, name="legend")
+        self.thread.start()
+
+    def submit(self, ticket, game, request):
+        if not (self.closed or self.dead):
+            self.jobs.put((ticket, game, request))
+
+    def close(self):
+        """Does not block: the thread tears the server down and exits."""
+        self.closed = True
+        self.jobs.put(None)
+        worker = self.worker
+        if worker is not None:
+            worker.kill()
+
+    def _next(self, job):
+        """Skip positions that a newer one has already replaced."""
+        while job is not None and not self.jobs.empty():
+            job = self.jobs.get()
+        return job
+
+    def _run(self):
+        failures = 0
+        job = self.jobs.get()
+        try:
+            while job is not None and not self.closed:
+                with self.open_server() as worker:
+                    self.worker = worker
+                    while job is not None and not self.closed:
+                        job = self._next(job)
+                        if job is None:
+                            break
+                        ticket, game, request = job
+                        try:
+                            move = worker.choose(request)
+                        except Exception:
+                            if self.closed:
+                                break
+                            log.exception("Legend search failed, keeping Mira policy")
+                            failures += 1
+                            self.results((ticket, game, request, None))
+                            if failures >= self.GIVE_UP_AFTER:
+                                self.dead = True
+                                return
+                            job = self.jobs.get()
+                            if failures % self.RESTART_SERVER_AFTER == 0:
+                                break  # the inference server may be what died
+                            continue
+                        failures = 0
+                        if move:
+                            self.results((ticket, game, request, move))
+                        else:
+                            log.info("Legend skipped position with unmatched simulator options")
+                        job = self.jobs.get()
+                self.worker = None
+        except Exception:
+            log.exception("Legend server unavailable")
+            self.dead = True
+            if job is not None:
+                self.results((*job, None))
+        finally:
+            self.worker = None

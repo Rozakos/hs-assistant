@@ -143,6 +143,12 @@ class PowerLogParser:
         if self._options is None:
             return []
 
+        if content.startswith("subOption "):
+            # Choose One and Titan abilities. Their targets are not the
+            # parent's: a Titan would seem able to attack whatever they hit.
+            self._option = None
+            return []
+
         match = OPTION_RE.match(content)
         if match:
             self._option = None

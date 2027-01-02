@@ -639,3 +639,32 @@ def test_capture_runs_on_one_worker_and_drops_when_busy(tmp_path, monkeypatch):
     assert shots.wait(wanted) and first.exists()
     shots.close()
     assert set(threads) == {"capture"} and not shots._waiting
+
+
+def test_legend_failure_keeps_miras_move(paths):
+    assistant, overlay, clock = make_app(paths)
+    move = plan_mod.Plan(steps=[plan_mod.Step("end_turn")], source="mira")
+    assistant._show_plan(move)
+    assistant._search_results.put((0, assistant._games, None, None))
+    assistant._pump_search()
+    assert overlay.plan is move
+
+
+def test_auto_mira_stops_when_the_model_cannot_load(paths, monkeypatch):
+    assistant, overlay, clock = make_app(paths, hearthmagician_dir="missing", mira_auto=True)
+    append(paths.power, new_game())
+    calls = []
+
+    def broken(root):
+        calls.append(root)
+        raise ValueError("no model")
+
+    monkeypatch.setattr(app_mod.mira, "Policy", broken)
+    monkeypatch.setattr(app_mod.mira, "decision", lambda state, deck: state.turn)
+    run(assistant, clock, 5)
+    deadline = time.monotonic() + 5
+    while assistant._mira_pending and time.monotonic() < deadline:
+        run(assistant, clock, 1)
+    append(paths.power, tag(2, "RESOURCES_USED", 1))
+    run(assistant, clock, 5)
+    assert len(calls) == 1

@@ -93,8 +93,18 @@ The assistant checks the result against the current position before displaying i
 It shows one move at a time. Search skips weapons, secrets, locations, unmatched
 deck counts and positions whose tracked actions cannot be reproduced. Reconstructed
 positions approximate history, buffs and hidden information. The simulator uses
-class-matched deck templates and the tracked remaining cards. Search times out
-after 15 seconds per position. See `state/app.log` for results and failures.
+class-matched deck templates and the tracked remaining cards. One worker process
+stays running; each position gets its own numbered request and a fresh game. A
+search that takes more than 15 seconds (45 for the first one) is dropped and the
+process replaced; after five failures in a row Legend stays off until the app is
+restarted. Rebuild `exp/bin/Coach` whenever `tools/hearthmagician/Coach.cs`
+changes. See `state/app.log` for results and failures.
+
+Marks on the game: a green ring on what to use, a gold arrow and ring on the
+target, the card's place in hand, and PLAY when there is nothing to aim at.
+Mira does not choose where a minion goes, and does not suggest Choose One cards,
+Titan abilities or answers to a Discover. `python tools/preview_marks.py DIR`
+renders the marks over a sketch of the board.
 
 ### Coach mode
 

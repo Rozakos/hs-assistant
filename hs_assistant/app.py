@@ -146,9 +146,9 @@ class Assistant:
         self._mira_results = queue.SimpleQueue()
         self._mira_shown = None
         self._mira_checked = None
-        self._search_jobs = queue.SimpleQueue()
+        self._mira_broken = False
+        self._legend = None
         self._search_results = queue.SimpleQueue()
-        self._search_thread = None
         self._search_ticket = 0
         if overlay is None:
             kwargs = {}
@@ -199,11 +199,14 @@ class Assistant:
             "dim",
         )
         self.overlay.after(FAST_MS, self._tick)
-        self.overlay.run()
-        self.shutdown()
+        try:
+            self.overlay.run()
+        finally:
+            self.shutdown()  # also on Ctrl+C, so no search process is left over
 
     def shutdown(self) -> None:
-        self._search_jobs.put(None)
+        if self._legend is not None:
+            self._legend.close()
         self._cancel_request()
         if self.ingame is not None:
             try:
@@ -621,6 +624,8 @@ class Assistant:
         quick.for_turn = state.turn
         quick.source = "local"
         quick.provisional = False
+        if self._plan and self._plan.source == "mira" and not quick.lethal:
+            return  # still the answer for this very position
         self._show_plan(quick)
 
     def _show_plan(self, plan: plan_mod.Plan | None) -> None:
@@ -706,7 +711,7 @@ class Assistant:
     # -- advice ------------------------------------------------------------
 
     def _auto_mira(self):
-        if not (self.config.hearthmagician_dir and self.config.mira_auto and self._live()):
+        if not (self.config.hearthmagician_dir and self.config.mira_auto and self._live()) or self._mira_broken:
             return
         if self._mira_pending or self._request or self.catching_up:
             return
@@ -734,6 +739,7 @@ class Assistant:
 
     def _start_mira(self, request):
         self._search_ticket += 1
+        self._mira_broken = False
         self._mira_pending = (self._games, request, self._plan)
         self.overlay.set_status("Mira is thinking" if self._mira_policy else "Loading Mira locally…", "dim")
 
@@ -754,9 +760,14 @@ class Assistant:
         index = self._mira_results.get()
         game, request, previous = self._mira_pending
         self._mira_pending = None
+        replaced = (self._plan is not previous and self._plan is not None
+                    and (self._plan.lethal or self._plan.source != "local"))
         if index is None:
+            # Without a model, every further move would try to load it again.
+            self._mira_broken = self._mira_policy is None
             self.overlay.set_status("Mira unavailable — see state/app.log", "warn")
-        elif game != self._games or previous is not self._plan or request != mira.decision(self.state, self.deck_watcher.deck):
+        elif (game != self._games or replaced or self._request
+                or request != mira.decision(self.state, self.deck_watcher.deck)):
             self.overlay.set_status("Position changed — ask Mira again", "dim")
         else:
             self._mira_shown = request
@@ -765,50 +776,28 @@ class Assistant:
             self._show_plan(request.plan(index))
             self.overlay.set_status("Mira · one move · local CPU", "good")
             if request.search and self.config.mira_legend:
-                self._search_jobs.put((self._search_ticket, self._games, request))
-                if self._search_thread is None:
-                    self._search_thread = threading.Thread(target=self._search_worker, name="legend", daemon=False)
-                    self._search_thread.start()
-
-    def _search_worker(self):
-        try:
-            with self._mira_policy.search_server() as worker:
-                while True:
-                    job = self._search_jobs.get()
-                    if job is None:
-                        return
-                    ticket, game, request = job
-                    if ticket != self._search_ticket:
-                        continue
-                    try:
-                        move = worker.choose(request)
-                        if move:
-                            self._search_results.put((ticket, game, request, move))
-                        else:
-                            log.info("Legend skipped position with unmatched simulator options")
-                    except Exception:
-                        log.exception("Legend search failed, keeping Mira policy")
-        except Exception:
-            log.exception("Legend server unavailable")
+                if self._legend is None:
+                    self._legend = mira.Legend(self._mira_policy.search_server, self._search_results.put)
+                self._legend.submit(self._search_ticket, self._games, request)
 
     def _pump_search(self):
         if self._search_results.empty():
             return
         ticket, game, request, move = self._search_results.get()
+        if move is None:
+            if ticket == self._search_ticket and self._plan and self._plan.source == "mira":
+                self.overlay.set_status("Legend failed — showing Mira's move", "warn")
+            return
         if (ticket != self._search_ticket or game != self._games or self._request
                 or not self._plan or self._plan.source != "mira"
                 or request != mira.decision(self.state, self.deck_watcher.deck)):
             return
         plan = request.plan(move["index"])
-        plan.summary = "Mira · Legend search"
         self._show_plan(plan)
         self.overlay.set_status("Legend · checked against legal moves", "good")
         log.info("Legend %s verified on turn %d", move["mode"], self.state.turn)
 
     def request_advice(self, question: str) -> None:
-        if self._mira_pending is not None:
-            self.overlay.set_status("Waiting for Mira", "dim")
-            return
         if self._request is not None:
             self.overlay.set_status("Already waiting on Claude", "warn")
             return

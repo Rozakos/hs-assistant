@@ -350,3 +350,21 @@ def test_everything_fits(ui, height):
     assert ui.question.winfo_rooty() + ui.question.winfo_height() <= ui.root.winfo_rooty() + height
     assert ui.deck_canvas.winfo_height() >= 2 * ui.list_row_h["deck"]
     assert ui.opp_canvas.winfo_height() >= 2 * ui.list_row_h["opp"]
+
+
+@pytest.mark.parametrize("source, target, ovals, lines, words", [
+    ((4, 0, 2), (2, 0, 1), 5, 2, ["1"]),       # attack: two rings, arrow, number
+    ((3, 1, 4), None, 3, 0, ["2", "PLAY"]),    # play with nothing to aim at
+    ((0, 0, 1), None, 2, 0, []),               # end turn
+])
+def test_move_marks(ui, source, target, ovals, lines, words):
+    from hs_assistant.ingame import InGameOverlay
+
+    canvas = tk.Canvas(ui.root)
+    marks = InGameOverlay.__new__(InGameOverlay)
+    marks.canvas = canvas
+    marks.draw_move(source, target, 1920, 1080)
+    kinds = [canvas.type(item) for item in canvas.find_all()]
+    assert (kinds.count("oval"), kinds.count("line")) == (ovals, lines)
+    assert texts(canvas) == words
+    canvas.destroy()
