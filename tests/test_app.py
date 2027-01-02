@@ -795,3 +795,18 @@ def test_a_found_win_stays_up_while_mira_looks_for_a_surer_one(paths, monkeypatc
     assistant._search_results.put((*submitted[0], {"index": 1, "mode": mode, "moves": {}}))
     assistant._pump_search()
     assert overlay.plan.steps[0].card == shown
+
+
+def test_mira_answers_a_real_mulligan_request_without_an_error(paths, monkeypatch):
+    assistant, overlay, clock = make_app(paths, hearthmagician_dir="model", mira_legend=True)
+    append(paths.power, new_game())
+    run(assistant, clock, 3)
+    hand = app_mod.mira.Mulligan({"State": {"Turn": 1}}, [(3, "A", "Yeti"), (4, "B", "Bolt")], [0, 1], "MAGE")
+    monkeypatch.setattr(app_mod.mira, "decision", lambda state, deck: None)
+    monkeypatch.setattr(app_mod.mira, "mulligan", lambda state, deck: hand)
+    monkeypatch.setattr(assistant, "_mira_now", lambda: hand)
+    assistant._mira_policy = SimpleNamespace(device="cuda", win_rates=dict)
+    assistant._mira_pending = (assistant._games, hand, assistant._plan)
+    assistant._mira_results.put(app_mod.mira.Judgement(0, .44, keep=[.9, .1]))
+    assistant._pump_mira()
+    assert [step.action for step in overlay.plan.steps] == ["keep", "toss"]

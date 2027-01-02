@@ -89,6 +89,7 @@ class Mulligan:
     """Places in `cards` in the order Mira was trained to answer them."""
     enemy_class: str
     search = None
+    blocked = prefer = ""
 
     @property
     def steps(self):
