@@ -219,7 +219,7 @@ def test_a_minion_with_nothing_to_target_is_still_playable():
 @pytest.mark.parametrize("size", [(1920, 1080), (2560, 1080), (1920, 1200)])
 def test_marks_stay_inside_the_picture_and_in_order(size):
     rect = geometry.render_rect(*size)
-    for zone, most in ((3, 10), (4, 7), (5, 7)):
+    for zone, most in ((3, 10), (4, 7), (5, 7), (8, 4)):
         for count in range(1, most + 1):
             spots = [geometry.move_point(zone, slot, count, *size) for slot in range(count)]
             assert all(rect.left < x < rect.right and rect.top < y < rect.bottom for x, y in spots)
@@ -228,3 +228,72 @@ def test_marks_stay_inside_the_picture_and_in_order(size):
     for zone in (0, 1, 2, 6, 7):
         x, y = geometry.move_point(zone, 0, 1, *size)
         assert rect.left < x < rect.right and rect.top < y < rect.bottom
+
+
+def discover(game, player=1, count_max=1):
+    for ident, number in ((70, 5), (71, 3), (72, 13)):
+        game.entity(ident, player, number, "SETASIDE", CARDTYPE="MINION" if number == 5 else "SPELL")
+    game.feed("DebugPrintEntityChoices",
+              f"id=3 Player=Me TaskList=49 ChoiceType=GENERAL CountMin=1 CountMax={count_max}",
+              "  Source=[entityName=Riddle id=31 zone=PLAY zonePos=0 cardId=T_9 player=1]",
+              *(f"  Entities[{i}]=[entityName=X id={ident} zone=SETASIDE zonePos=0 cardId=T_{n} player={player}]"
+                for i, (ident, n) in enumerate(((70, 5), (71, 3), (72, 13)))))
+    return game.read()
+
+
+def standard():
+    game = Game()
+    game.start().format_type = "FT_STANDARD"
+    return game
+
+
+def test_discover_offers_one_move_per_card():
+    game = standard()
+    decision = mira.decision(discover(game))
+    assert [(a["ActionType"], a["SourceCardId"], a["TargetCardId"]) for a in decision.sample["Actions"]] == [
+        (4, "T_9", "T_5"), (4, "T_9", "T_3"), (4, "T_9", "T_13")]
+    state = decision.sample["State"]
+    assert state["Dense128"][105] == 1
+    yeti = state["Tokens"][decision.sample["Actions"][0]["TargetTokenIdx"]-1]
+    assert yeti["Zone"] == 8 and yeti["Attrs"][2:4] == [.4, .5] and yeti["Attrs"][7:9] == [0, 1]
+    assert decision.search is None
+    assert decision.plan(1)._move == ((8, 1, 3), None)
+    assert steps(decision.plan(1)) == [("pick", "Bolt", "")]
+    # Our pick is sent: the advice must go.
+    game.feed("SendChoices", "id=3 ChoiceType=GENERAL")
+    assert mira.decision(game.state) is None
+
+
+def test_only_our_own_single_picks_are_judged():
+    assert mira.decision(discover(standard(), player=2)) is None
+    assert mira.decision(discover(standard(), count_max=2)) is None
+
+
+def choose_one(*subs):
+    game = Game()
+    game.hand(30, 22, 3)
+    game.start().format_type = "FT_STANDARD"
+    game.minion(40, 2, 5, 4, 5)
+    for ident, number in ((80, 23), (81, 24)):
+        game.entity(ident, 1, number, "SETASIDE", CARDTYPE="SPELL")
+    game.feed("DebugPrintOptions", "id=9",
+              "option 0 type=END_TURN mainEntity= error=INVALID errorParam=",
+              "option 1 type=POWER mainEntity=[name=Claw id=30 zone=HAND] error=NONE", *subs)
+    return mira.decision(game.read())
+
+
+def test_each_half_of_choose_one_is_a_move_with_its_own_targets():
+    decision = choose_one(
+        "subOption 0 entity=[name=Maul id=80 zone=SETASIDE] error=NONE errorParam=",
+        "target 0 entity=[name=Yeti id=40 zone=PLAY] error=NONE",
+        "subOption 1 entity=[name=Grow id=81 zone=SETASIDE] error=NONE errorParam=")
+    moves = [(a["ActionType"], a["ChooseOne"], a["HasTarget"]) for a in decision.sample["Actions"]]
+    assert moves == [(0, 1, True), (0, 2, False), (5, -1, False)]
+    assert [decision.plan(i).steps[0].note for i in (0, 1)] == ["Choose Maul, Hand #1", "Choose Grow, Hand #1"]
+
+
+def test_a_refused_half_is_not_offered():
+    decision = choose_one(
+        "subOption 0 entity=[name=Maul id=80 zone=SETASIDE] error=REQ_TARGET_TO_PLAY errorParam=",
+        "subOption 1 entity=[name=Grow id=81 zone=SETASIDE] error=NONE errorParam=")
+    assert [a["ChooseOne"] for a in decision.sample["Actions"]] == [2, -1]

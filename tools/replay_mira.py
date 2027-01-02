@@ -1,6 +1,6 @@
 """Run the real network and Legend search over the newest Hearthstone logs.
 
-    .venv\\Scripts\\python tools\\replay_mira.py [positions to search, default 25]
+    .venv\\Scripts\\python tools\\replay_mira.py [positions to search, default 25] [cpu|gpu]
 
 Reads the logs only. Shows why positions are skipped, what fails and how long it takes.
 """
@@ -31,10 +31,10 @@ def decisions(folder, db):
         if name == "Decks.log":
             watcher.feed(line)
             continue
-        events = parser.feed(line)
-        for event in events:
+        for event in parser.feed(line):
             state.apply(event)
-        if events and state.in_game and state.options:
+            if not (state.in_game and (state.options or state.choice)):
+                continue
             found = mira.decision(state, watcher.deck)
             if found is not None and found != last:
                 last = found
@@ -46,13 +46,13 @@ def main():
     config = Config.load()
     folder = newest_session_dir(config.logs_dir)
     found = list(decisions(folder, cards.load()))
-    policy = mira.Policy(Path(config.hearthmagician_dir))
+    policy = mira.Policy(Path(config.hearthmagician_dir), sys.argv[2] if len(sys.argv) > 2 else config.mira_device)
     times, picks = [], []
     for _, request in found:
         start = time.perf_counter()
         picks.append(policy.choose(request))
         times.append(time.perf_counter() - start)
-    print(f"{len(found)} positions, network median {statistics.median(times)*1000:.0f} ms, worst {max(times)*1000:.0f} ms")
+    print(f"{len(found)} positions on the {policy.device}, network median {statistics.median(times)*1000:.0f} ms, worst {max(times)*1000:.0f} ms")
     search = [(turn, r, p) for (turn, r), p in zip(found, picks) if r.search]
     print(f"{len(search)} of them can be searched")
     search = search[::max(1, len(search) // limit)][:limit]
@@ -62,7 +62,7 @@ def main():
             start = time.perf_counter()
             try:
                 move = worker.choose(request)
-                result = "skipped by the simulator" if move is None else \
+                result = f"skipped: {worker.missing}" if move is None else \
                     "same move as the network" if move["index"] == pick else "another move"
             except Exception as exc:  # the list of failures is the point of this tool
                 result = f"FAILED {str(exc).strip().splitlines()[0][:150]}"

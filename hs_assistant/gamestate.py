@@ -286,6 +286,7 @@ class GameState:
         self.in_game: bool = False
         self._name_to_player: dict[str, int] = {}
         self._options: dict[int, Option] | None = None
+        self._choice: Event | None = None
         self._swapping = False
         self.game_type = ""
         self.format_type = ""
@@ -320,6 +321,11 @@ class GameState:
         return self._options
 
     @property
+    def choice(self) -> Event | None:
+        """The Discover waiting for our pick: entity offers the cards in choices."""
+        return self._choice
+
+    @property
     def opponent_player_id(self) -> int | None:
         if self.local_player_id is None:
             return None
@@ -337,6 +343,15 @@ class GameState:
 
     def _on_options(self, event: Event) -> None:
         self._options = event.options if self.is_local_turn() else None
+
+    def _on_choice(self, event: Event) -> None:
+        offered = [self.entities.get(ref.entity_id) for ref in event.choices]
+        ours = offered and all(e is not None and e.controller == self.local_player_id for e in offered)
+        self._choice = event if ours and self.is_local_turn() else None
+
+    def _on_chosen(self, event: Event) -> None:
+        if self._choice is not None and self._choice.entity_id == event.entity_id:
+            self._choice = None
 
     def _entity(self, entity_id: int) -> Entity:
         entity = self.entities.get(entity_id)

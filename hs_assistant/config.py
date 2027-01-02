@@ -63,6 +63,8 @@ class Config:
     """Optional path to a trusted HearthMagician checkout, including its weights."""
     mira_auto: bool = False
     mira_legend: bool = False
+    mira_device: str = "auto"
+    """auto (the graphics card when torch can use it), cpu or gpu."""
 
     # --- Claude ------------------------------------------------------------
     use_claude: str = "ask"

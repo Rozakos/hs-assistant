@@ -89,6 +89,7 @@ ACTION_VERBS = {
     "attack": "Attack",
     "hero_power": "Hero Power",
     "equip": "Equip",
+    "pick": "Pick",
     "end_turn": "End turn",
 }
 

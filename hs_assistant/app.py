@@ -746,7 +746,8 @@ class Assistant:
         def score():
             try:
                 if self._mira_policy is None:
-                    self._mira_policy = mira.Policy(Path(self.config.hearthmagician_dir))
+                    self._mira_policy = mira.Policy(Path(self.config.hearthmagician_dir),
+                                                     self.config.mira_device)
                 self._mira_results.put(self._mira_policy.choose(request))
             except Exception:
                 log.exception("Mira inference failed")
@@ -774,7 +775,7 @@ class Assistant:
             log.info("Mira verified current legal move on turn %d among %d candidates",
                      self.state.turn, len(request.steps))
             self._show_plan(request.plan(index))
-            self.overlay.set_status("Mira · one move · local CPU", "good")
+            self.overlay.set_status(f"Mira · one move · local {'GPU' if self._mira_policy.device == 'cuda' else 'CPU'}", "good")
             if request.search and self.config.mira_legend:
                 if self._legend is None:
                     self._legend = mira.Legend(self._mira_policy.search_server, self._search_results.put)

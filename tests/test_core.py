@@ -40,6 +40,8 @@ CARDS = CardDB([
     card(18, "Seed", "SPELL", 1, text="<b>Questline:</b> Take 12 damage on your turns. <b>Reward:</b> <b>Lifesteal</b>. Deal $3 damage to the enemy hero."),
     card(19, "Steady Shot", "HERO_POWER", 2, text="<b>Hero Power</b> Deal $2 damage to the enemy hero."),
     card(20, "Twin Blade", "WEAPON", 3, attack=3, health=2, text="<b>Windfury</b>", mechanics=["WINDFURY"]),
+    card(22, "Claw or Grow", "SPELL", 3, text="<b>Choose One</b>", mechanics=["CHOOSE_ONE"]),
+    card(23, "Maul", "SPELL", 3), card(24, "Grow", "SPELL", 3),
     card(11, "Filler A"), card(12, "Filler B"),
 ])
 

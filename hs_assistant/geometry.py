@@ -174,6 +174,9 @@ def move_point(zone: int, slot: int, count: int, width: int, height: int):
     elif zone in (4, 5):
         x = (slot - (count - 1) / 2) * .135
         y = .545 if zone == 4 else .369
+    elif zone == 8:
+        # A Discover spreads like the mulligan. Four cards still fit at this pitch.
+        return mulligan_card_centres(count, width, height)[slot]
     else:
         return None
     return round(centre + x * rect.height), round(rect.top + y * rect.height)

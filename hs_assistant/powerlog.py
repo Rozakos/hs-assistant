@@ -48,6 +48,9 @@ SUB_OPTION_RE = re.compile(r"^subOption \d+ entity=(?P<entity>.*?) error=(?P<err
 TARGET_RE = re.compile(r"^target \d+ entity=(?P<entity>.*?) error=(?P<error>\w+)")
 # UNKNOWN ENTITY nests brackets, which ENTITY_RE cannot span.
 ENTITY_ID_RE = re.compile(r" id=(\d+) zone=")
+CHOICES_RE = re.compile(r"^id=(?P<id>\d+) .*ChoiceType=(?P<type>\w+) CountMin=(?P<min>\d+) CountMax=(?P<max>\d+)")
+CHOICE_ITEM_RE = re.compile(r"^(?P<kind>Source|Entities\[\d+\])=(?P<entity>.*)$")
+CHOICE_ID_RE = re.compile(r"^id=(\d+)\b")
 BLOCK_START_RE = re.compile(r"^BLOCK_START BlockType=(?P<block_type>\w+) Entity=(?P<entity>.+?) EffectCardId=")
 PLAYER_NAME_RE = re.compile(r"PlayerID=(?P<player_id>\d+), PlayerName=(?P<name>.+?)\s*$")
 
@@ -94,6 +97,8 @@ class Option:
     targets: list[int] = field(default_factory=list)
     has_target_list: bool = False
     """The game listed targets, so this needs (or can take) one."""
+    subs: list[Option] = field(default_factory=list)
+    """The halves of a Choose One card, left to right, each with its own targets."""
 
     @property
     def ok(self) -> bool:
@@ -116,6 +121,8 @@ class Event:
     player_id: int | None = None
     name: str = ""
     options: dict[int, Option] | None = None
+    choices: list[EntityRef] = field(default_factory=list)
+    """Cards offered by a Discover; entity is the card that offers them."""
 
 
 class PowerLogParser:
@@ -130,6 +137,9 @@ class PowerLogParser:
         self._pending_indent = -1
         self._options: dict[int, Option] | None = None
         self._option: Option | None = None
+        self._parent: Option | None = None  # whose subOptions are being read
+        self._choice: Event | None = None
+        self._sent_choices = -1
         # How much of the open block has been handed out already.
         self._sent_tags = -1
         self._sent_options = -1
@@ -147,11 +157,16 @@ class PowerLogParser:
             # Choose One and Titan abilities. Their targets are not the
             # parent's: a Titan would seem able to attack whatever they hit.
             self._option = None
+            match = SUB_OPTION_RE.match(content)
+            found = ENTITY_ID_RE.search(match["entity"]) if match else None
+            if found and self._parent is not None:
+                self._option = Option(int(found[1]), match["error"])
+                self._parent.subs.append(self._option)
             return []
 
         match = OPTION_RE.match(content)
         if match:
-            self._option = None
+            self._option = self._parent = None
             found = ENTITY_ID_RE.search(match["entity"])
             # Retail logs use INVALID for the empty mainEntity on option zero,
             # even on turns where the subsequent SendOption selects it.
@@ -159,7 +174,7 @@ class PowerLogParser:
                     and match["error"] in ("NONE", "INVALID")):
                 self._options[0] = Option(0)  # No source entity for End Turn.
             elif match["type"] == "POWER" and found:
-                self._option = Option(int(found[1]), match["error"])
+                self._option = self._parent = Option(int(found[1]), match["error"])
                 self._options[self._option.entity_id] = self._option
             return []
         match = TARGET_RE.match(content)
@@ -172,6 +187,28 @@ class PowerLogParser:
                     self._option.targets.append(target)
         return []
 
+    def _feed_choices(self, body: str) -> list[Event]:
+        """A Discover (or any "pick one of these") the game is showing."""
+        content = body.strip()
+        match = CHOICES_RE.match(content)
+        if match:
+            events = self._flush()
+            if match["type"] == "GENERAL":
+                self._choice = Event(kind="choice", entity_id=int(match["id"]),
+                                     value=f"{match['min']}-{match['max']}")
+            return events
+        match = CHOICE_ITEM_RE.match(content)
+        if match and self._choice is not None:
+            # Hidden cards print nested brackets; only the number is readable.
+            ref = parse_entity_ref(match["entity"])
+            if ref.entity_id is None and (found := ENTITY_ID_RE.search(match["entity"])):
+                ref = EntityRef(entity_id=int(found[1]))
+            if match["kind"] == "Source":
+                self._choice.entity = ref
+            else:
+                self._choice.choices.append(ref)
+        return []
+
     def feed(self, line: str) -> list[Event]:
         match = LINE_RE.match(line)
         if not match:
@@ -182,6 +219,13 @@ class PowerLogParser:
 
         if method == "GameState.DebugPrintOptions":
             return self._feed_option(body)
+
+        if method == "GameState.DebugPrintEntityChoices":
+            return self._feed_choices(body)
+
+        if method in ("GameState.SendChoices", "GameState.DebugPrintEntitiesChosen"):
+            found = CHOICE_ID_RE.match(body.strip())
+            return self._flush() + [Event(kind="chosen", entity_id=int(found[1]))] if found else []
 
         if method == "GameState.DebugPrintGame":
             name_match = PLAYER_NAME_RE.search(body)
@@ -231,10 +275,14 @@ class PowerLogParser:
             events.append(self._pending)
             self._sent_tags = len(self._pending.tags)
         if self._options is not None:
-            size = sum(1 + len(o.targets) for o in self._options.values())
+            size = sum(1 + len(o.targets) + sum(1 + len(s.targets) for s in o.subs)
+                       for o in self._options.values())
             if size != self._sent_options:
                 events.append(Event(kind="options", options=self._options))
                 self._sent_options = size
+        if self._choice is not None and len(self._choice.choices) != self._sent_choices:
+            events.append(self._choice)
+            self._sent_choices = len(self._choice.choices)
         return events
 
     def _flush(self) -> list[Event]:
@@ -242,8 +290,8 @@ class PowerLogParser:
         events = self._emit()
         self._pending = None
         self._pending_indent = -1
-        self._options = self._option = None
-        self._sent_tags = self._sent_options = -1
+        self._options = self._option = self._parent = self._choice = None
+        self._sent_tags = self._sent_options = self._sent_choices = -1
         return events
 
     def _begin(self, event: Event, indent: int) -> list[Event]:

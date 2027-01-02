@@ -10,7 +10,7 @@ internal static partial class TurnValueExperiment
 {
     // Local stdin only. A new search and trace for each observed position.
     private record CoachToken(string CardId, int Zone, double[] Attrs, int Age, int Attacks);
-    private record CoachMove(int ActionType, int SourceTokenIdx, int TargetTokenIdx);
+    private record CoachMove(int ActionType, int SourceTokenIdx, int TargetTokenIdx, int ChooseOne);
     private record CoachBoard(long Id, int Turn, string[] Classes, CoachToken[] Tokens, string[] Remaining,
         int EnemyDeck, int Played, CoachMove[] Actions);
 
@@ -32,7 +32,7 @@ internal static partial class TurnValueExperiment
                 var session = start(enemy.Label, own.Label, 2, "legend");
                 var result = CoachSearch(board, session, meta);
                 Console.WriteLine("COACH " + JsonSerializer.Serialize(
-                    new { id, result.index, result.position, result.mode }));
+                    new { id, result.index, result.position, result.mode, result.missing }));
             }
             catch (Exception e)
             {
@@ -43,7 +43,7 @@ internal static partial class TurnValueExperiment
         return 0;
     }
 
-    private record CoachReply(int index, int position, string mode);
+    private record CoachReply(int index, int position, string mode, string missing = null);
 
     private static CoachReply CoachSearch(CoachBoard board, PlaySession session, ExperimentMeta meta)
     {
@@ -97,6 +97,12 @@ internal static partial class TurnValueExperiment
                 p.BaseMana = Stat(12);
                 p.UsedMana = Math.Max(0, Stat(12) - Stat(11));
                 p.TemporaryMana = Math.Max(0, Stat(11) - Stat(12));
+                // Attack from a Hero Power or a card, this turn only. Python declines positions with a weapon.
+                if (p == game.Player1 && Stat(3) > 0)
+                {
+                    SabberStoneCore.Enchants.Effects.Attack_N(Stat(3)).ApplyTo(p.Hero, true);
+                    p.Hero.IsExhausted = !Flag(6);  // it has attacked already
+                }
             }
             else if (t.Zone == 3)
             {
@@ -112,6 +118,12 @@ internal static partial class TurnValueExperiment
             {
                 var m = (Minion)Add(p, t.CardId, Zone.PLAY);
                 item = m;
+                // Created asleep when the card says so, but the one in the game may be awake.
+                if (!Flag(17) && m.IsDormant)
+                {
+                    SabberStoneCore.Actions.DormantRules.MarkAwake(m);
+                    m.LeaveDormant();
+                }
                 m[GameTag.ATK] = Stat(0);
                 m[GameTag.HEALTH] = Stat(15);
                 m.Damage = Stat(15) - Stat(1);
@@ -135,11 +147,17 @@ internal static partial class TurnValueExperiment
         {
             var a = DescribeAutoAction(task, pointers);
             return Array.FindIndex(board.Actions, x => x.ActionType == a.ActionType &&
-                x.SourceTokenIdx == a.SourceTokenIdx && x.TargetTokenIdx == a.TargetTokenIdx);
+                x.SourceTokenIdx == a.SourceTokenIdx && x.TargetTokenIdx == a.TargetTokenIdx && x.ChooseOne == a.ChooseOne);
         }
         var legal = Legal(game, 0).Where(t => Index(t) >= 0).ToList();
         // index -1: the simulator cannot reproduce every move the game offers.
-        if (legal.Select(Index).Distinct().Count() != board.Actions.Length) return new(-1, -1, "skip");
+        var known = legal.Select(Index).ToHashSet();
+        if (known.Count != board.Actions.Length)
+            return new(-1, -1, "skip", string.Join("; ", board.Actions.Where((_, i) => !known.Contains(i)).Select(x =>
+            {
+                string Card(int token) => token > 0 ? board.Tokens[token - 1].CardId : "-";
+                return $"type {x.ActionType} {Card(x.SourceTokenIdx)} -> {Card(x.TargetTokenIdx)} choose {x.ChooseOne}";
+            })));
         session.Trace.BeforeDecision(game);
         var chosen = session.Ai.Choose(game, legal, false);
         return new(Index(chosen), (chosen as PlayCardTask)?.ZonePosition ?? -1,

@@ -191,21 +191,21 @@ class InGameOverlay:
                                             arrowshape=(5*stroke, 6*stroke, 2*stroke))
             ring(end, aim, gold)
         ring(start, radius, mint)
-        if source[0] in (3, 4):
+        if source[0] in (3, 4, 8):
             x, y = start
             y -= radius
             badge = max(12, round(15*scale))
             self.canvas.create_oval(x-badge, y-badge, x+badge, y+badge, fill=mint, outline=SHADOW, width=2)
             self.canvas.create_text(x, y, text=str(source[1]+1), fill=SHADOW,
                                     font=("Segoe UI", -badge-3, "bold"))
-            if source[0] == 3 and not end:
+            if source[0] in (3, 8) and not end:
                 # Nothing to aim at. A word, because an arrow from the middle
                 # of the hand would end on your own hero and read as a target.
                 y -= badge + round(28*scale)
                 half_w, half_h = round(52*scale), round(20*scale)
                 self.canvas.create_rectangle(x-half_w, y-half_h, x+half_w, y+half_h,
                                              fill=gold, outline=SHADOW, width=3)
-                self.canvas.create_text(x, y, text="PLAY", fill=SHADOW,
+                self.canvas.create_text(x, y, text="PICK" if source[0] == 8 else "PLAY", fill=SHADOW,
                                         font=("Segoe UI", -round(28*scale), "bold"))
 
     def show_mulligan(self, verdicts: list[bool]) -> None:

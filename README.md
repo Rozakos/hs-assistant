@@ -84,6 +84,23 @@ The first suggestion uses the 37.2.2 direct policy with an approximate encoding
 of visible entities and legal targets. It skips unsupported choices and leaves
 missing features at zero.
 
+**Graphics card.** `"mira_device"` is `"auto"`: Mira uses the graphics card when
+torch can, else the processor; `"cpu"` and `"gpu"` force one. `start.bat` prefers
+the environment `%LOCALAPPDATA%\mira-gpu` when it exists. To make it for an AMD
+RX 9070 XT (about 1.5 GB to download), with this folder's other packages in it too:
+
+    py -3.12 -m venv %LOCALAPPDATA%\mira-gpu
+    %LOCALAPPDATA%\mira-gpu\Scripts\pip install anthropic mss requests Pillow numpy
+    %LOCALAPPDATA%\mira-gpu\Scripts\pip install "torch[device-gfx1201]==2.12.0+rocm7.14.1" --index-url https://repo.amd.com/rocm/whl-multi-arch/
+
+On the same 39 positions both gave the same answers; direct advice took 0.03 s
+instead of 0.15-0.2 s, the search 0.25 s instead of 0.6 s (worst 1.5 s, not 5.7 s).
+`mira_server.py` turns off two attention kernels that fail in that build.
+
+Discover and other "pick one" screens get direct advice (no search), and each half
+of a Choose One card is a move of its own. Titans are not covered: the simulator
+has none, and none are in Standard.
+
 With `"mira_legend": true`, the local coach worker can refine that move with
 HearthMagician's Legend preset (whole-turn search and 16 sampled replies).
 This requires the modified HearthMagician checkout with `exp/Coach.cs` and

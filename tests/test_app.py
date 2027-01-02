@@ -655,8 +655,8 @@ def test_auto_mira_stops_when_the_model_cannot_load(paths, monkeypatch):
     append(paths.power, new_game())
     calls = []
 
-    def broken(root):
-        calls.append(root)
+    def broken(*_):
+        calls.append(1)
         raise ValueError("no model")
 
     monkeypatch.setattr(app_mod.mira, "Policy", broken)

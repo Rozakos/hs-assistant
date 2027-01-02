@@ -98,6 +98,7 @@ it only while the board it was asked about is still the board on the table.
 | `solver.py` | Search over this turn's attack orders, weapon included. Lethal first, then trades. See below. |
 | `plan.py` | `Plan`/`Step` model + JSON schema. The contract between advisor and UI. |
 | `mira.py` | Optional HearthMagician advice: board → network sample, and the one long-lived search worker. Needs `tools/hearthmagician/`. |
+| `mira_server.py` | Starts HearthMagician's inference server with the attention kernels that work on AMD. |
 | `snapshot.py` | Renders state to `state/current.txt`. Powers coach mode and is the debug view of what the model was told. |
 | `art.py` | Card tiles from HearthstoneJSON's CDN, cached to `data/tiles/`, downloaded on worker threads. |
 | `capture.py` | `mss` screenshots; ring buffer plus per-turn calibration frames. |

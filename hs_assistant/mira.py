@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+from .mira_server import plain_attention
 from .plan import Plan, Step
 
 log = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ BASIC_POWERS = dict(zip(
     (f"HERO_{i:02}bp" for i in range(1, 10)),
     "CS2_102 CS2_049 CS2_083b CS2_101 DS1h_292 CS2_017 CS2_056 CS2_034 CS1h_001".split(),
 ))
+SPELL_SCHOOLS = ("ARCANE", "FIRE", "FROST", "NATURE", "HOLY", "SHADOW", "FEL")
 # Hero and hero power skins (HERO_08c, HERO_09aqhp, CS1h_001_H1) play as the basic card.
 SKIN_RE = re.compile(r"^(HERO_\d\d)[a-z]*?(?:(?:bp|hp)(\d?))?$")
 LEGACY_SKIN_RE = re.compile(r"^((?:CS2|CS1h|DS1h)_\w+?)_H\d+$")
@@ -64,6 +66,9 @@ class Decision:
         def point(pointer):
             return self.points[pointer-1] if pointer >= 1 else None
 
+        if action["ActionType"] == 4:
+            plan._move = point(action["TargetTokenIdx"]), None
+            return plan
         source = (0, 0, 1) if action["ActionType"] == 5 else point(action["SourceTokenIdx"])
         plan._move = source, point(action["TargetTokenIdx"])
         return plan
@@ -73,9 +78,68 @@ def _counts(ids):
     return [dict(Id=key, Count=count) for key, count in Counter(ids).items() if count > 0]
 
 
+def _remaining(state, deck):
+    remaining = Counter(deck.counts) if deck else Counter()
+    remaining.subtract(state.drawn_from_deck(state.local_player_id))
+    return remaining
+
+
+def _sample(state, remaining, dense, tokens, actions):
+    return dict(State=dict(Turn=state.turn, Dense128=dense, Tokens=tokens, OwnDeck=_counts(remaining),
+                           OppPlayed=_counts(c.card_id for c in state.opponent_revealed_cards())),
+                Actions=actions)
+
+
+def _pick(state, deck, choice, dense, tokens, pointers, points):
+    """One candidate per card a Discover offers, encoded as the network saw them in training."""
+    dense[105] = 1
+    source = choice.entity
+    source_id = source.entity_id if source else None
+    offering = state.entities.get(source_id)
+    source_card = model_id((offering.card_id if offering else "") or (source.card_id if source else ""))
+    mana = state.mana(state.local_player_id)[0]
+    actions, steps = [], []
+    for slot, ref in enumerate(choice.choices):
+        entity = state.entities[ref.entity_id]
+        card = state.card_for(entity)
+        if card is None:
+            return None  # a hidden card: nothing to judge
+
+        def has(*names):
+            return any(entity.int_tag(name) or name in card.mechanics for name in names)
+
+        def stat(name, printed):
+            return max(0, entity.int_tag(name, printed or 0))
+
+        cost = stat("COST", card.cost)
+        attack, health = (card.attack or 0, card.health or 0)
+        attrs = [0.] * 56
+        attrs[:12] = [cost/10, cost <= mana, attack/10, health/10, has("TAUNT"), has("DIVINE_SHIELD"),
+                      has("DEATHRATTLE"), card.card_type == "SPELL", card.card_type == "MINION",
+                      card.card_type in ("WEAPON", "LOCATION"),
+                      min(99, stat("ATK", attack))/10, min(99, stat("HEALTH", health))/10]
+        attrs[12:19] = [has(name) for name in ("RUSH", "CHARGE", "LIFESTEAL", "POISONOUS", "REBORN")] + [
+            has("WINDFURY", "MEGA_WINDFURY"), has("BATTLECRY")]
+        school = entity.tag("SPELL_SCHOOL")
+        attrs[19] = (int(school) if school.isdigit() else
+                     SPELL_SCHOOLS.index(school) + 1 if school in SPELL_SCHOOLS else 0) / 8
+        tokens.append(dict(CardId=model_id(entity.card_id), Zone=8, Slot=min(slot, 7), Attrs=attrs))
+        points.append((8, slot, len(choice.choices)))
+        pointers.setdefault(ref.entity_id, len(tokens))
+        steps.append(Step("pick", card.name, "", f"Card {slot+1} of {len(choice.choices)}"))
+        actions.append(dict(ActionType=4, SourceTokenIdx=pointers.get(source_id, -1), TargetTokenIdx=len(tokens),
+                            SourceCardId=source_card, TargetCardId=tokens[-1]["CardId"], Position=-1, ChooseOne=-1,
+                            HasTarget=True, TargetIsOwnHero=False, TargetIsEnemyHero=False,
+                            IsMinionPlayWithBoard=False))
+    return Decision(_sample(state, _remaining(state, deck), dense, tokens, actions), steps, list(pointers), points)
+
+
 def decision(state, deck=None):
     if not (state.in_game and not state.game_over and state.game_kind == "standard"
-            and state.is_local_turn() and not state.in_mulligan and state.options):
+            and state.is_local_turn() and not state.in_mulligan and (state.options or state.choice)):
+        return None
+    choice, options = state.choice, state.options or {}
+    if choice and (choice.value != "1-1" or len(choice.choices) < 2):
         return None
     me, enemy = state.local_player_id, state.opponent_player_id
     players = (me, enemy)
@@ -107,7 +171,7 @@ def decision(state, deck=None):
         return attrs
 
     def ready(entity):
-        option = state.options.get(entity.entity_id)
+        option = options.get(entity.entity_id)
         return bool(option and option.ok)
 
     boards = [state.board(p) for p in players]
@@ -201,8 +265,11 @@ def decision(state, deck=None):
             attrs[9] = entity.int_tag("EXHAUSTED")
             attrs[14] = ready(entity)
 
+    if choice:
+        return _pick(state, deck, choice, dense, tokens, pointers, points)
+
     actions, steps = [], []
-    for source, option in state.options.items():
+    for source, option in options.items():
         if not option.ok or source not in pointers:
             continue
         entity = state.entities[source]
@@ -216,13 +283,26 @@ def decision(state, deck=None):
         if kind is None or (kind in (1, 2) and not option.targets):
             continue
         card = state.card_for(entity)
-        if card and "CHOOSE_ONE" in card.mechanics and kind in (0, 3):
+        choose_one = bool(card and "CHOOSE_ONE" in card.mechanics)
+        if choose_one and kind == 3:
             continue
-        targets = option.targets if option.has_target_list else [None]
-        # A minion whose battlecry has nothing to hit is still playable.
-        if not targets and kind == 0 and entity.card_type != "SPELL":
-            targets = [None]
-        for target in targets:
+        # Each half of a Choose One card is a move of its own. Without halves
+        # the game does both at once.
+        halves = ([(i, sub) for i, sub in enumerate(option.subs, 1) if sub.ok] if choose_one and option.subs
+                  else [(0 if choose_one else -1, option)])
+        moves = []
+        for half, offer in halves:
+            targets = offer.targets if offer.has_target_list else [None]
+            # A minion whose battlecry has nothing to hit is still playable.
+            if not targets and kind == 0 and entity.card_type != "SPELL":
+                targets = [None]
+            chosen = ""
+            if half > 0:
+                offered = state.entities.get(offer.entity_id)
+                found = state.card_for(offered) if offered else None
+                chosen = f"Choose {found.name if found else ('left', 'right')[min(half, 2) - 1]}"
+            moves += [(half, chosen, target) for target in targets]
+        for half, chosen, target in moves:
             if target is not None and target not in pointers:
                 continue
             dest = pointers.get(target, -1)
@@ -234,12 +314,13 @@ def decision(state, deck=None):
             if zone in (3, 4):
                 position = points[pointers[source]-1][1] + 1
                 note = f"Hand #{position}" if zone == 3 else f"Board #{position}"
+            note = ", ".join(filter(None, (chosen, note)))
             steps.append(Step("play" if location else ("play", "attack", "attack", "hero_power")[kind],
                               labels[source], target_name, note))
             actions.append(dict(ActionType=kind, SourceTokenIdx=pointers[source], TargetTokenIdx=dest,
                                 SourceCardId=tokens[pointers[source]-1]["CardId"],
                                 TargetCardId=tokens[dest-1]["CardId"] if target else "",
-                                Position=-1, ChooseOne=-1, HasTarget=target is not None,
+                                Position=-1, ChooseOne=half, HasTarget=target is not None,
                                 TargetIsOwnHero=dest == 1, TargetIsEnemyHero=dest == 2, IsMinionPlayWithBoard=False))
     if not actions:
         return None
@@ -249,11 +330,8 @@ def decision(state, deck=None):
                             SourceCardId="", TargetCardId="", Position=-1, ChooseOne=-1,
                             HasTarget=False, TargetIsOwnHero=False, TargetIsEnemyHero=False,
                             IsMinionPlayWithBoard=False))
-    remaining = Counter(deck.counts) if deck else Counter()
-    remaining.subtract(state.drawn_from_deck(me))
-    sample = dict(State=dict(Turn=state.turn, Dense128=dense, Tokens=tokens, OwnDeck=_counts(remaining),
-                             OppPlayed=_counts(c.card_id for c in state.opponent_revealed_cards())),
-                  Actions=actions)
+    remaining = _remaining(state, deck)
+    sample = _sample(state, remaining, dense, tokens, actions)
     result = Decision(sample, steps, list(pointers), points)
     # Decline search where the snapshot cannot reproduce major public effects.
     if (len(actions) > 1 and sum(remaining.values()) == state.deck_count(me)
@@ -273,7 +351,14 @@ def decision(state, deck=None):
 
 
 class Policy:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, device="auto"):
+        import torch
+        ready = torch.cuda.is_available()  # also true for an AMD card with the ROCm build
+        if device == "gpu" and not ready:
+            raise RuntimeError("mira_device is gpu, but this Python has no working GPU build of torch")
+        self.device = "cuda" if ready and device != "cpu" else "cpu"
+        if self.device == "cuda":
+            plain_attention()
         checkpoint = root / "weights/ema1301.pt"
         with checkpoint.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != CHECKSUM:
@@ -287,13 +372,13 @@ class Policy:
         self.engine = engine
         self.root = root
         self.checkpoint = checkpoint
-        self.model, self.vocab = engine.load_checkpoint(checkpoint, "cpu")
+        self.model, self.vocab = engine.load_checkpoint(checkpoint, self.device)
         self.model.eval()
 
     def choose(self, request):
         config = self.model.config
         row = self.engine.encode_state(request.sample, self.vocab, config=config)
-        batch = self.engine.pack_states([row], "cpu", config=config)
+        batch = self.engine.pack_states([row], self.device, config=config)
         import torch
         with torch.inference_mode():
             logits = self.model(batch)["policy_logits"][0]
@@ -307,15 +392,21 @@ class Policy:
         @contextmanager
         def server():
             exp = self.root / "exp"
+            gpu = self.device == "cuda"
             args = SimpleNamespace(
                 dotnet=Path.home() / ".dotnet/hearthmagician/dotnet.exe",
-                worker=exp / "bin/Coach/Experiment.dll", device="cpu", bf16=False, compile=False,
+                worker=exp / "bin/Coach/Experiment.dll", device=self.device, bf16=False, compile=False,
                 port=0, server_flags=["--static-weights", "--cpu-threads", "4"],
                 decks_info=self.engine.deck_pool_info(exp / "decks/ladder-3722/mix-20261228b/decks.json"),
             )
             sys.path.insert(0, str(exp))
             try:
                 from autostone_gpu_server import gpu_spec
+                if gpu and not hasattr(self.engine, "_plain_server"):
+                    self.engine._plain_server = start = self.engine._server_process
+                    # command: python -u autostone_gpu_server.py ...
+                    self.engine._server_process = lambda command: start(
+                        [*command[:2], str(Path(__file__).with_name("mira_server.py")), *command[2:]])
                 rules = self.engine.checkpoint_rules(str(self.checkpoint))
                 manager = self.engine.gpu_server(args, self.checkpoint)
             finally:
@@ -349,6 +440,7 @@ class SearchWorker:
         self.cwd = cwd
         self.process = None
         self.closed = False
+        self.missing = None
         self._lock = threading.Lock()
         self._ident = 0
         self._fresh = True
@@ -434,6 +526,7 @@ class SearchWorker:
                 continue  # answers an earlier position
             if reply.get("error"):
                 raise RuntimeError(f"Legend worker: {reply['error']}")
+            self.missing = reply.get("missing")  # what the simulator cannot do here; the replay tool prints it
             index = reply.get("index")
             if (isinstance(index, int) and 0 <= index < count
                     and reply.get("mode") in ("search", "lethal")):
