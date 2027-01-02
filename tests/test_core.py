@@ -515,3 +515,29 @@ def test_downloads_happen_once_and_survive_being_offline(tmp_path, monkeypatch):
     stale = meta.MetaStore(CARDS, tmp_path)
     stale._load("standard")
     assert len(calls) == 2 and stale.get("standard") is not None
+
+
+def test_a_card_shown_to_both_players_does_not_swap_the_sides():
+    state, parser = GameState(CARDS), PowerLogParser()
+
+    def feed(method, *lines):
+        for text in lines:
+            for event in parser.feed(f"{HEAD}{method}() - {text}"):
+                state.apply(event)
+
+    feed("DebugPrintPower", "CREATE_GAME", "    GameEntity EntityID=1",
+         "    Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=1]",
+         "    Player EntityID=3 PlayerID=2 GameAccountId=[hi=1 lo=2]")
+    for ident, owner, card, zone in ((10, 1, "", "HAND"), (11, 1, "T_5", "DECK"), (20, 2, "", "DECK")):
+        feed("DebugPrintPower", f"FULL_ENTITY - Creating ID={ident} CardID={card}",
+             f"    tag=ZONE value={zone}", f"    tag=CONTROLLER value={owner}")
+    # Their Start of Game card was revealed in the deck and is now drawn.
+    feed("DebugPrintPower", "TAG_CHANGE Entity=11 tag=ZONE value=HAND ")
+    assert state.local_player_id is None
+    feed("DebugPrintPower", "SHOW_ENTITY - Updating Entity=20 CardID=T_3", "    tag=ZONE value=HAND",
+         "TAG_CHANGE Entity=20 tag=NUM_TURNS_IN_HAND value=1 ")
+    assert state.local_player_id == 2
+    # The names settle it, whatever was guessed before.
+    state.local_player_id = 1
+    feed("DebugPrintGame", "PlayerID=1, PlayerName=UNKNOWN HUMAN PLAYER", "PlayerID=2, PlayerName=Me#1234")
+    assert state.local_player_id == 2

@@ -415,6 +415,8 @@ class GameState:
         player = self.players.setdefault(event.player_id, PlayerInfo(player_id=event.player_id))
         player.name = event.name
         self._name_to_player[event.name] = event.player_id
+        if event.name == "UNKNOWN HUMAN PLAYER" and event.player_id in (1, 2):
+            self.local_player_id = 3 - event.player_id  # the game knows its own player's name
 
     def _on_full_entity(self, event: Event) -> None:
         if event.entity_id is None:
@@ -543,7 +545,10 @@ class GameState:
         if self.local_player_id is not None:
             return
         if entity.zone == ZONE_HAND and entity.card_id and entity.controller in (1, 2):
-            self.local_player_id = entity.controller
+            # Start of Game cards are shown to both players, so one face-up card among
+            # hidden ones is the opponent's.
+            if all(e.card_id for e in self._entities_in(ZONE_HAND, entity.controller)):
+                self.local_player_id = entity.controller
 
     # -- queries -----------------------------------------------------------
 
