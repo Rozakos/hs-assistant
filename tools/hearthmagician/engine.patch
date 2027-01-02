@@ -1,0 +1,44 @@
+diff --git a/exp/AutoStonePlay.cs b/exp/AutoStonePlay.cs
+index 7f43425..7032492 100644
+--- a/exp/AutoStonePlay.cs
++++ b/exp/AutoStonePlay.cs
+@@ -78,7 +78,7 @@ internal static partial class TurnValueExperiment
+                 ["gumbel_scale"] = "0",
+                 ["ev_rerank_top"] = difficulty == "normal" ? "0" : "16",
+                 ["ev_prior_lambda"] = difficulty == "normal" ? "0" : "0.015",
+-                ["turn_search"] = difficulty == "legend" ? "32" : "0",
++                ["turn_search"] = difficulty == "legend" ? $"{32 * V7Int(options, "coach_strength", 1)}" : "0",
+                 ["reply_hands"] = difficulty == "legend" ? "head" : "",
+             };
+             if (difficulty == "legend")
+@@ -86,7 +86,7 @@ internal static partial class TurnValueExperiment
+                 settings["turn_prior"] = "0.02";
+                 settings["turn_minp"] = "0.005";
+                 settings["turn_final"] = "16";
+-                settings["reply_draws"] = "16";
++                settings["reply_draws"] = $"{16 * V7Int(options, "coach_strength", 1)}";
+                 settings["reply_view"] = "own";
+             }
+             var search = AutoSearch(settings, duel: true);
+@@ -161,6 +161,9 @@ internal static partial class TurnValueExperiment
+             legal = s.Legal?.Select((t, i) => PlayAction(t, i)).ToArray(),
+         };
+ 
++        if (V7Int(options, "coach_stdin", 0) == 1)
++            return CoachLoop(run.Decks, run.Meta, Start);
++
+         string origin = $"http://127.0.0.1:{http}";
+         using var listener = new HttpListener();
+         listener.Prefixes.Add(origin + "/");
+diff --git a/exp/AutoStoneReplyHands.cs b/exp/AutoStoneReplyHands.cs
+index 619c29e..9928440 100644
+--- a/exp/AutoStoneReplyHands.cs
++++ b/exp/AutoStoneReplyHands.cs
+@@ -244,6 +244,7 @@ internal static partial class TurnValueExperiment
+                         return result;
+                     });
+                     if (next == null) continue;
++                    CoachObserve(lanes[job.Lane], job.Draw, job.State, task, next);
+                     FairBotState observed = null;
+                     if (job.Observer != null)
+                     {

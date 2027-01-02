@@ -139,6 +139,14 @@ class Plan:
     source: str = "claude"
     """Who wrote it: local (built-in planner) | claude."""
     lethal: bool = False
+    more: bool = False
+    """The turn goes on after these steps, with a card not in hand yet."""
+    others: list[tuple[str, float]] = field(default_factory=list)
+    """Other first moves and what they change in the chance to win."""
+    replies: list[tuple[str, float]] = field(default_factory=list)
+    """Cards the opponent may answer with and how often that came up."""
+    reply_damage: float = 0
+    """Damage to your hero in those answers, on average."""
 
     @property
     def is_empty(self) -> bool:

@@ -12,7 +12,8 @@ internal static partial class TurnValueExperiment
     private record CoachToken(string CardId, int Zone, double[] Attrs, int Age, int Attacks);
     private record CoachMove(int ActionType, int SourceTokenIdx, int TargetTokenIdx, int ChooseOne);
     private record CoachBoard(long Id, int Turn, string[] Classes, CoachToken[] Tokens, string[] Remaining,
-        int EnemyDeck, int Played, CoachMove[] Actions);
+        int EnemyDeck, int Played, CoachMove[] Actions, bool First = true, CoachPlay[] Plays = null, bool Dump = false);
+    private record CoachPlay(string Card, int Turn, bool Own, bool Original);
 
     private static int CoachLoop(ImportedDeck[] decks, ExperimentMeta meta,
         Func<string, string, int, string, PlaySession> start)
@@ -31,8 +32,12 @@ internal static partial class TurnValueExperiment
                 var enemy = Pick(1);
                 var session = start(enemy.Label, own.Label, 2, "legend");
                 var result = CoachSearch(board, session, meta);
-                Console.WriteLine("COACH " + JsonSerializer.Serialize(
-                    new { id, result.index, result.position, result.mode, result.missing }));
+                Console.WriteLine("COACH " + JsonSerializer.Serialize(new
+                {
+                    id, result.index, result.position, result.mode, result.missing,
+                    result.win, result.root, result.moves, result.line, result.replies, result.damage, result.death,
+                    result.state
+                }));
             }
             catch (Exception e)
             {
@@ -43,7 +48,59 @@ internal static partial class TurnValueExperiment
         return 0;
     }
 
-    private record CoachReply(int index, int position, string mode, string missing = null);
+    private record CoachStep(int type, int source, int target, int choose, int position);
+
+    // moves: chance to win after each move the search compared, over the same sampled worlds. line: the whole turn.
+    // replies: cards the opponent played in the simulated answers, with the share of answers; damage, death: to our hero.
+    private record CoachReply(int index, int position, string mode, string missing = null)
+    {
+        public double? win { get; init; }
+        public double? root { get; init; }
+        public Dictionary<int, double> moves { get; init; }
+        public CoachStep[] line { get; init; }
+        public object[][] replies { get; init; }
+        public double damage { get; init; }
+        public double death { get; init; }
+        public object state { get; init; }  // with Dump: what the engine itself would show the network, to compare with ours
+    }
+
+    private sealed partial class AutoStoneSeatPolicy
+    {
+        // What is left in the own deck: the network judges every position with it.
+        internal void CoachDeck(IEnumerable<string> cards) => explicitOwnDeck = cards.GroupBy(c => c).ToDictionary(g => g.Key, g => g.Count());
+        internal BotAction[] CoachLine => cachedPlan?.Moves;
+        internal object CoachRoot => LastRoot?.State;
+
+        // One simulated answer: what was played and what it did to us. Filled by the hook in AutoStoneReplyHands.cs.
+        internal sealed class CoachAnswer { public readonly HashSet<string> Cards = []; public int Before = -1, After; public bool Dead; }
+        internal readonly Dictionary<(int Root, string Line, int Draw), CoachAnswer> CoachAnswers = [];
+
+        private static string CoachKey(IEnumerable<BotAction> path) => string.Join(",", path);
+
+        private void CoachObserve(SearchLane lane, int draw, FairBotState before, PlayerTask task, FairBotState after)
+        {
+            var key = (lane.RootIndex, CoachKey(lane.Path), draw);
+            if (!CoachAnswers.TryGetValue(key, out var answer)) CoachAnswers[key] = answer = new();
+            int Life(FairBotState state)
+            {
+                var hero = Seat(state.FingerprintGame, actor).Hero;
+                return hero.Health + hero.Armor;
+            }
+            if (answer.Before < 0) answer.Before = Life(before);
+            answer.After = Life(after);
+            answer.Dead = after.IsTerminal && answer.After <= 0;
+            if (task is PlayCardTask && task.Source?.Card.Id is { } id) answer.Cards.Add(id);
+        }
+
+        // The answers to the chosen line, or to other lines with the same first move.
+        internal List<CoachAnswer> CoachAnswersTo(int root)
+        {
+            string line = cachedPlan == null ? null : CoachKey(cachedPlan.Moves);
+            var same = CoachAnswers.Where(x => x.Key.Root == root).ToArray();
+            var exact = same.Where(x => x.Key.Line == line).ToArray();
+            return (exact.Length > 0 ? exact : same).Select(x => x.Value).ToList();
+        }
+    }
 
     private static CoachReply CoachSearch(CoachBoard board, PlaySession session, ExperimentMeta meta)
     {
@@ -69,6 +126,8 @@ internal static partial class TurnValueExperiment
             p.Hero[GameTag.FATIGUE] = 0;
             p[GameTag.FATIGUE] = 0;
         }
+        if (!board.First) game.FirstPlayer = game.Player2;
+        session.Ai.CoachDeck(board.Remaining);
         game.BeginLiveSnapshotHistory();
         var rng = new Random(session.Seed);
         foreach (var id in board.Remaining.OrderBy(_ => rng.Next()))
@@ -142,6 +201,21 @@ internal static partial class TurnValueExperiment
             pointers[item.Id] = i + 1;
         }
         game.Player1.NumCardsPlayedThisTurn = board.Played;
+        // Both players' cards of earlier turns. Each gets an entity number of its own: the opponent's are counted by it.
+        var past = game.HistoryFacts;
+        int entity = 1_000_000;
+        foreach (var play in board.Plays ?? [])
+            if (TryCard(play.Card) is { } card)
+            {
+                int who = players[play.Own ? 0 : 1].Id;
+                long id = past.Sequence;
+                past.Append(new ManaSpentFact(id, play.Turn, who, who, ++entity, 0, 0, HistoryPaymentKind.Play, id));
+                past.Append(new CardPlayedFact(past.Sequence, play.Turn, who, who, entity, past.Definition(card), card, play.Original, id, 0));
+                if (card.Type == CardType.SPELL)
+                    past.Append(new SpellCastFact(past.Sequence, play.Turn, who, who, entity, past.Definition(card), card, play.Original, past.Sequence,
+                        HistoryCastKind.Player, HistoryCastOutcome.Completed));
+                past.Append(new CardPlayCompletedFact(past.Sequence, play.Turn, who, who, id));
+            }
         game.SyncLiveTurnHistory();
         int Index(PlayerTask task)
         {
@@ -160,7 +234,34 @@ internal static partial class TurnValueExperiment
             })));
         session.Trace.BeforeDecision(game);
         var chosen = session.Ai.Choose(game, legal, false);
-        return new(Index(chosen), (chosen as PlayCardTask)?.ZonePosition ?? -1,
-                   session.Ai.LastDecision.Kind.ToString());
+        var note = session.Ai.LastDecision;
+        var found = note.Search;
+        var moves = new Dictionary<int, double>();
+        if (found?.Ev != null)
+            for (int i = 0; i < found.Ev.Length; i++)
+                if (double.IsFinite(found.Ev[i]) && Index(note.Tasks[i]) is >= 0 and var move)
+                    moves[move] = Math.Max(moves.GetValueOrDefault(move, 0), Math.Round(found.Ev[i], 4));
+
+        // Cards that are not on the table yet have no number here: 0. The app stops the line there.
+        int Token(int entity) => entity <= 0 ? -1 : pointers.GetValueOrDefault(entity, 0);
+        var line = session.Ai.CoachLine?.Select(a => new CoachStep(a.Type switch
+        {
+            PlayerTaskType.PLAY_CARD => 0, PlayerTaskType.MINION_ATTACK => 1, PlayerTaskType.HERO_ATTACK => 2,
+            PlayerTaskType.HERO_POWER => 3, PlayerTaskType.END_TURN => 5, _ => 4,
+        }, Token(a.Source), Token(a.Target), a.ChooseOne, a.Position)).ToArray();
+
+        var answers = found == null ? [] : session.Ai.CoachAnswersTo(found.Chosen);
+        int count = Math.Max(1, answers.Count);
+        return new(Index(chosen), (chosen as PlayCardTask)?.ZonePosition ?? -1, note.Kind.ToString())
+        {
+            win = note.Kind == "lethal" ? 1 : found?.Ev is { } ev && double.IsFinite(ev[found.Chosen])
+                ? Math.Round(ev[found.Chosen], 4) : null,
+            root = Math.Round(session.Ai.LastValue, 4), moves = moves, line = line,
+            replies = answers.SelectMany(a => a.Cards).GroupBy(c => c).OrderByDescending(g => g.Count()).Take(6)
+                .Select(g => new object[] { g.Key, Math.Round(g.Count() / (double)count, 3) }).ToArray(),
+            damage = Math.Round(answers.Sum(a => Math.Max(0, a.Before - a.After)) / (double)count, 1),
+            death = Math.Round(answers.Count(a => a.Dead) / (double)count, 3),
+            state = board.Dump ? session.Ai.CoachRoot : null,
+        };
     }
 }

@@ -180,3 +180,9 @@ def move_point(zone: int, slot: int, count: int, width: int, height: int):
     else:
         return None
     return round(centre + x * rect.height), round(rect.top + y * rect.height)
+
+
+def gap_point(position: int, count: int, width: int, height: int):
+    """The spot on your side between minions where a new one goes."""
+    rect = render_rect(width, height)
+    return round(width / 2 + (position - count / 2) * .135 * rect.height), round(rect.top + .545 * rect.height)

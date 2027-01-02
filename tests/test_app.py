@@ -147,7 +147,7 @@ def test_mira_discards_a_late_answer(paths, monkeypatch):
     assistant, overlay, clock = make_app(paths)
     initial = object()
     assistant._mira_pending = (assistant._games, initial, None)
-    assistant._mira_results.put(0)
+    assistant._mira_results.put(app_mod.mira.Judgement(0))
     monkeypatch.setattr(app_mod.mira, "decision", lambda state, deck: None)
     assistant._pump_mira()
     assert assistant._mira_pending is None
@@ -668,3 +668,78 @@ def test_auto_mira_stops_when_the_model_cannot_load(paths, monkeypatch):
     append(paths.power, tag(2, "RESOURCES_USED", 1))
     run(assistant, clock, 5)
     assert len(calls) == 1
+
+
+class FakeRequest:
+    """A position with three moves; the search likes number 1."""
+    steps = [plan_mod.Step("play", f"move {i}") for i in range(3)]
+    search = {"x": 1}
+
+    def advice(self, judged):
+        return plan_mod.Plan(steps=[plan_mod.Step("play", f"move {judged.index}")], source="mira")
+
+    def line(self, found):
+        return plan_mod.Plan(steps=[plan_mod.Step("play", f"searched {found['index']}")], source="mira",
+                             replies=[("NOT_A_CARD", .5)])
+
+    def find(self, source, target, sub):
+        return {30: 0, 31: 1, 32: 2}.get(source)
+
+    def same(self, a, b):
+        return a == b
+
+    def label(self, index):
+        return f"move {index}"
+
+
+def judged_position(paths, monkeypatch, moves):
+    """An app that has judged and searched the position on screen."""
+    assistant, overlay, clock = make_app(paths, hearthmagician_dir="model", mira_legend=True)
+    append(paths.power, new_game())
+    run(assistant, clock, 3)
+    request = FakeRequest()
+    monkeypatch.setattr(app_mod.mira, "decision", lambda state, deck: request)
+    monkeypatch.setattr(app_mod.mira, "mulligan", lambda state, deck: request)
+    submitted = []
+    assistant._legend = SimpleNamespace(submit=lambda *job: submitted.append(job), close=lambda: None)
+    assistant._mira_policy = SimpleNamespace(device="cuda", win_rates=dict)
+    assistant._mira_pending = (assistant._games, request, assistant._plan)
+    assistant._mira_results.put(app_mod.mira.Judgement(0, .42, [[("X", .9)]]))
+    assistant._pump_mira()
+    assert overlay.plan.steps[0].card == "move 0"
+    assert overlay.of("set_win")[-1] == ([(assistant.state.turn, .42)],)
+    assistant._search_results.put((*submitted[0], {"index": 1, "mode": "search", "moves": moves}))
+    assistant._pump_search()
+    assert overlay.plan.steps[0].card == "searched 1" and overlay.plan.replies == []
+    return assistant, overlay
+
+
+@pytest.mark.parametrize("played, moves, summary, notes", [
+    (30, {0: .40, 1: .52}, "Your costliest moves (1 move checked)", ["Turn 1, about 12% worse than: move 1"]),
+    (30, {0: .51, 1: .52}, "No costly move found (1 move checked)", []),
+    (31, {0: .40, 1: .52}, "No costly move found (1 move checked)", []),
+    (32, {0: .40, 1: .52}, None, None),  # the search never looked at it
+])
+def test_the_match_review_names_moves_that_cost_something(paths, monkeypatch, played, moves, summary, notes):
+    assistant, overlay = judged_position(paths, monkeypatch, moves)
+    assistant._apply(lambda event: [event], app_mod_event(played))
+    assistant._on_game_end()
+    plan = overlay.plan
+    assert (plan and plan.summary) == summary
+    if plan:
+        assert plan.source == "review" and [step.note for step in plan.steps] == notes
+
+
+def app_mod_event(entity):
+    from hs_assistant.powerlog import Event
+    return Event(kind="sent", entity_id=entity)
+
+
+def test_guesses_go_only_on_the_hand_they_were_made_for(paths):
+    assistant, overlay, clock = make_app(paths)
+    assistant._name = lambda card: {"A": "Brawl"}.get(card, "")
+    slots = [dict(known="", coin=False), dict(known="Execute", coin=False)]
+    assistant._their_cards = [[("A", .4), ("B", .3)], [("A", .4)]]
+    assert assistant._with_guesses(slots)[0]["guesses"] == [("Brawl", .4)]
+    assert "guesses" not in slots[1]
+    assert "guesses" not in assistant._with_guesses([dict(known="", coin=False)])[0]

@@ -198,6 +198,47 @@ def main(out: Path) -> None:
 
     ui.root.destroy()
 
+    # with Mira: no chat, chance to win, the whole turn, their hand and answers
+    ui = Overlay(geometry="460x1300+600+20", on_mira=lambda: None)
+    ui.describe_card = lambda card_id: card_id
+    ui.set_vitals(vitals)
+    ui.set_status("Legend · whole turn checked", "good")
+    ui.set_deck(*deck())
+    ui.set_opponent_cards(*opponent())
+    ui.set_prediction([("Control Warrior", 72), ("Odd Quest Warrior", 18)],
+                      "This deck wins 52% of its ladder games")
+    guessed = [dict(slot) for slot in HAND]
+    guessed[0]["guesses"] = [("Brawl", .41), ("Shield Slam", .2)]
+    guessed[2]["guesses"] = [("Shield Slam", .24), ("Execute", .1)]
+    ui.set_opponent_hand(guessed)
+    ui.set_win([(1, .5), (3, .47), (5, .55), (7, .41), (9, .38), (11, .52), (11, .56), (13, .63)])
+    turn = Plan(
+        source="mira", for_turn=13, more=True, reply_damage=6.2,
+        steps=[Step("play", "Azure Drake", "", "Hand #4, between Chillwind Yeti and Mana Wyrm"),
+               Step("attack", "Chillwind Yeti", "enemy Acolyte of Pain"),
+               Step("hero_power", "Fireblast", "face")],
+        others=[("Play Water Elemental", -.004), ("Play Frostbolt  →  enemy Acolyte of Pain", -.031),
+                ("End turn", -.14)],
+        replies=[("Brawl", .44), ("Shield Slam", .31), ("Execute", .12)])
+    ui.set_plan(turn, db.by_name)
+    shot("11-mira-turn")
+    ui._toggle_collapse()
+    shot("12-mira-collapsed")
+    ui._toggle_collapse()
+    ui.root.geometry("460x1000+600+20")
+    shot("13-mira-1000px")
+    ui.root.geometry("380x760+600+20")
+    shot("14-mira-narrow")
+    ui.root.geometry("460x1000+600+20")
+    ui.set_status("Game lost", "bad")
+    ui.set_plan(Plan(
+        source="review", summary="Your costliest moves (23 moves checked)",
+        steps=[Step("play", "Flamestrike", "", "Turn 5, about 12% worse than: Play Azure Drake"),
+               Step("attack", "Chillwind Yeti", "face",
+                    "Turn 7, about 6% worse than: Chillwind Yeti  →  enemy Acolyte of Pain")]), db.by_name)
+    shot("15-mira-review")
+    ui.root.destroy()
+
 
 if __name__ == "__main__":
     main(Path(sys.argv[1] if len(sys.argv) > 1 else "ui-shots"))

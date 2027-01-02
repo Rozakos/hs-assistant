@@ -97,7 +97,7 @@ it only while the board it was asked about is still the board on the table.
 | `advisor.py` | Builds the prompt, calls Claude with **structured output**, writes the resulting `Plan`. |
 | `solver.py` | Search over this turn's attack orders, weapon included. Lethal first, then trades. See below. |
 | `plan.py` | `Plan`/`Step` model + JSON schema. The contract between advisor and UI. |
-| `mira.py` | Optional HearthMagician advice: board → network sample, and the one long-lived search worker. Needs `tools/hearthmagician/`. |
+| `mira.py` | Optional HearthMagician advice: board → network sample, `Decision` (a move) and `Mulligan` requests, and the one long-lived search worker. Needs `tools/hearthmagician/`. See below. |
 | `mira_server.py` | Starts HearthMagician's inference server with the attention kernels that work on AMD. |
 | `snapshot.py` | Renders state to `state/current.txt`. Powers coach mode and is the debug view of what the model was told. |
 | `art.py` | Card tiles from HearthstoneJSON's CDN, cached to `data/tiles/`, downloaded on worker threads. |
@@ -192,6 +192,23 @@ Rules that keep it honest:
 - Costs are the live `COST` tag, never the printed cost.
 - It replans on every change, so a random result or a draw just gives a new
   plan. Median 1 ms, worst 67 ms over 121 positions from real games.
+
+## Mira (`mira.py`, `tools/hearthmagician/`)
+
+- `decision()` / `mulligan()` build a request; `Policy.judge()` scores it (move,
+  chance to win, their hand) in ~30 ms; the search worker then returns a turn,
+  which `Decision.line()` turns into a `Plan`. `app._mira_now()` is the one test
+  for "is this answer still about the board on the table".
+- **Show the network's chance to win, not the search's.** Against eight recorded
+  matches the search was far too optimistic (mean .67 where the network said .53).
+  Differences between searched moves are fine.
+- A fact missing from our sample costs accuracy silently. Adding the real ones
+  (mana cap, tribes, earlier plays, deaths, effects) took the log loss of the
+  chance to win from .72 to .65. Slots the trained layout lists as unused must stay 0.
+- The review compares the move sent (`powerlog` event `sent`) with the last search
+  *before* the state changes. A move the search never looked at counts as unknown.
+- With `mira_device` "auto", two Python processes that open the GPU in the same
+  second can make one fall back to the processor.
 
 ## Predicting the opponent (`predict.py`)
 

@@ -6,6 +6,7 @@ zones, mana, health and card identities are exact rather than inferred.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 
 from .cards import CardDB, Card, clean_card_text, pretty_class
@@ -51,6 +52,10 @@ class Entity:
     """Turn it entered its owner's hand."""
     opening: bool = False
     """Dealt in the opening hand and not swapped away: a kept card."""
+    hand_from: str = ""
+    """Zone it came from when it entered the hand; empty if it was created there."""
+    hand_step: str = ""
+    """Step of the game at that moment: tells the turn's draw from the rest."""
 
     def tag(self, name: str, default: str = "") -> str:
         return self.tags.get(name, default)
@@ -288,6 +293,15 @@ class GameState:
         self._options: dict[int, Option] | None = None
         self._choice: Event | None = None
         self._swapping = False
+        self.plays: list[tuple[int, int, int]] = []
+        """(turn, player, entity) of every card either side has played."""
+        self.deathrattles = Counter()
+        """Minions with a Deathrattle each player has had on the board."""
+        self.moves_made = 0
+        """Moves we have sent this turn."""
+        self.last_turn_start: tuple | None = None
+        """strength() when our previous turn began."""
+        self._this_turn_start = (0, None)
         self.game_type = ""
         self.format_type = ""
 
@@ -306,8 +320,9 @@ class GameState:
         elif event.tag == "FormatType":
             self.format_type = event.value
 
-    def _entered_hand(self, entity: Entity) -> None:
+    def _entered_hand(self, entity: Entity, before: str = "") -> None:
         entity.hand_turn = self.turn
+        entity.hand_from, entity.hand_step = before, self.step
         # Replacements arrive once the choices are in; the first deal is before.
         entity.opening = self.turn <= 1 and self.step in ("", "BEGIN_MULLIGAN") and not self._swapping
 
@@ -343,11 +358,19 @@ class GameState:
 
     def _on_options(self, event: Event) -> None:
         self._options = event.options if self.is_local_turn() else None
+        if self._options is not None and self._this_turn_start[0] != self.turn:
+            self.last_turn_start = self._this_turn_start[1]
+            self._this_turn_start = (self.turn, self.strength())
+            self.moves_made = 0
 
     def _on_choice(self, event: Event) -> None:
         offered = [self.entities.get(ref.entity_id) for ref in event.choices]
         ours = offered and all(e is not None and e.controller == self.local_player_id for e in offered)
         self._choice = event if ours and self.is_local_turn() else None
+
+    def _on_sent(self, event: Event) -> None:
+        """Our move is on its way: apply() has already dropped the old list."""
+        self.moves_made += 1
 
     def _on_chosen(self, event: Event) -> None:
         if self._choice is not None and self._choice.entity_id == event.entity_id:
@@ -400,7 +423,20 @@ class GameState:
             entity.original = not self.step and self.turn <= 1
         elif entity.zone == ZONE_HAND:
             self._entered_hand(entity)
+        self._arrived(entity, "")
         self._maybe_identify_local_player(entity)
+
+    def _played(self, entity: Entity) -> None:
+        """The game marks a card as just played the moment it leaves the hand."""
+        if entity.controller in (1, 2):
+            self.plays.append((self.turn, entity.controller, entity.entity_id))
+
+    def _arrived(self, entity: Entity, before: str) -> None:
+        if entity.zone != ZONE_PLAY or before == ZONE_PLAY or entity.controller is None:
+            return
+        card = self.card_for(entity)
+        if card and card.card_type == "MINION" and "DEATHRATTLE" in card.mechanics:
+            self.deathrattles[entity.controller] += 1
 
     def _on_show_entity(self, event: Event) -> None:
         if event.entity_id is None:
@@ -415,7 +451,10 @@ class GameState:
         before = entity.zone
         entity.tags.update(event.tags)
         if entity.zone == ZONE_HAND and before != ZONE_HAND:
-            self._entered_hand(entity)
+            self._entered_hand(entity, before)
+        self._arrived(entity, before)
+        if event.tags.get("JUST_PLAYED") == "1":
+            self._played(entity)
 
     def _on_change_entity(self, event: Event) -> None:
         if event.entity_id is not None:
@@ -443,7 +482,10 @@ class GameState:
                     self._swapping = True  # mulligan: this one was sent back
                     entity.opening = False
             elif event.value == ZONE_HAND and before != ZONE_HAND:
-                self._entered_hand(entity)
+                self._entered_hand(entity, before)
+            self._arrived(entity, before)
+        elif event.tag == "JUST_PLAYED" and event.value == "1":
+            self._played(entity)
 
         if entity_id == self.game_entity_id:
             self._refresh_game_tags()
@@ -687,6 +729,12 @@ class GameState:
         hero = self.hero(player_id)
         return hero is not None and hero.int_tag("IMMUNE") == 1
 
+    def strength(self) -> tuple[int, int, int, int]:
+        """Our life, theirs, our attack on the board, theirs."""
+        sides = (self.local_player_id, self.opponent_player_id)
+        return (*(sum(self.hero_health(p)) for p in sides),
+                *(sum(max(0, m.attack) for m in self.board(p)) for p in sides))
+
     def spell_power(self, player_id: int | None) -> int:
         return sum(m.spell_power for m in self.board(player_id))
 
@@ -802,6 +850,13 @@ class GameState:
         anything keyed only on turn changes misses it entirely.
         """
         return self.in_game and self.step in ("BEGIN_MULLIGAN", "MULLIGAN")
+
+    @property
+    def mulligan_open(self) -> bool:
+        """The mulligan is on and we have not confirmed our choice yet."""
+        player = self.players.get(self.local_player_id)
+        owner = self.entities.get(player.entity_id) if player else None
+        return self.in_mulligan and not (owner and owner.tag("MULLIGAN_STATE") in ("DEALING", "WAITING", "DONE"))
 
     def mulligan_hand(self) -> list[Card | None]:
         """The cards you are being offered, in left-to-right order.

@@ -368,3 +368,45 @@ def test_move_marks(ui, source, target, ovals, lines, words):
     assert (kinds.count("oval"), kinds.count("line")) == (ovals, lines)
     assert texts(canvas) == words
     canvas.destroy()
+
+
+def test_with_mira_the_chat_is_gone_and_her_answers_show():
+    from hs_assistant.overlay import Overlay
+
+    try:
+        ui = Overlay(geometry="460x1000+0+0", on_mira=lambda: None)
+    except tk.TclError:
+        pytest.skip("no display")
+    try:
+        assert ui.question is None
+        settle(ui)
+        assert not ui.win_canvas.winfo_ismapped()
+        ui.set_win([(3, .5), (5, .62)])
+        ui.set_opponent_hand([{"held": 1, "guesses": [("Brawl", .4)]}, {"held": 2, "guesses": [("Brawl", .5)]}])
+        ui.set_plan(Plan(source="mira", more=True, reply_damage=4, steps=[Step("play", "Yeti")],
+                         others=[("End turn", -.08), ("Play Bolt", 0.)], replies=[("Brawl", .5)]), lambda name: None)
+        settle(ui)
+        assert {"62%", "+12 since last turn"} <= set(texts(ui.win_canvas))
+        assert "Mira's guess: Brawl 70%" in texts(ui.hand_canvas)
+        shown = " ".join(texts(ui.plan_canvas))
+        for words in ("Then look again", "End turn", "−8%", "about equal", "They may answer with Brawl 50%. You take about 4"):
+            assert words in shown
+        ui.set_win([])
+        settle(ui)
+        assert not ui.win_canvas.winfo_ismapped()
+    finally:
+        ui.root.destroy()
+
+
+def test_a_new_minion_gets_a_mark_where_it_goes(ui):
+    from hs_assistant.geometry import gap_point, move_point
+    from hs_assistant.ingame import InGameOverlay
+
+    left, right = (move_point(4, slot, 2, 1920, 1080)[0] for slot in (0, 1))
+    assert left < gap_point(1, 2, 1920, 1080)[0] < right < gap_point(2, 2, 1920, 1080)[0]
+    marks = InGameOverlay.__new__(InGameOverlay)
+    marks.canvas = tk.Canvas(ui.root)
+    marks.draw_move((3, 0, 3), None, 1920, 1080, (1, 2))
+    kinds = [marks.canvas.type(item) for item in marks.canvas.find_all()]
+    assert kinds.count("line") == 2 and kinds.count("polygon") == 1
+    marks.canvas.destroy()

@@ -297,3 +297,95 @@ def test_a_refused_half_is_not_offered():
         "subOption 0 entity=[name=Maul id=80 zone=SETASIDE] error=REQ_TARGET_TO_PLAY errorParam=",
         "subOption 1 entity=[name=Grow id=81 zone=SETASIDE] error=NONE errorParam=")
     assert [a["ChooseOne"] for a in decision.sample["Actions"]] == [2, -1]
+
+
+def offered(game, *lines):
+    game.feed("DebugPrintOptions", "id=9", "option 0 type=END_TURN mainEntity= error=INVALID errorParam=", *lines)
+    return mira.decision(game.read())
+
+
+def test_the_move_sent_is_found_again():
+    game = standard()
+    game.hand(30, 3, 1)
+    game.minion(42, 2, 6, 0, 4)
+    found = offered(game, "option 1 type=POWER mainEntity=[name=Bolt id=30 zone=HAND] error=NONE",
+                    "target 0 entity=[name=Wall id=42 zone=PLAY] error=NONE",
+                    "target 1 entity=[name=Hero id=5 zone=PLAY] error=NONE")
+    sent = [event for event in game.parser.feed(
+        "D 12:00:00.0000000 GameState.SendOption() - selectedOption=1 selectedSubOption=-1 selectedTarget=5 "
+        "selectedPosition=0") if event.kind == "sent"]
+    assert [(e.entity_id, e.target, e.sub) for e in sent] == [(30, 5, -1)]
+    index = found.find(30, 5)
+    assert found.label(index) == "Play Bolt  →  face"
+    assert found.label(found.find(0)) == "End turn"
+    assert found.find(99) is None
+
+
+def test_a_searched_turn_becomes_a_plan():
+    game = standard()
+    game.hand(31, 5, 4)
+    game.minion(40, 1, 7, 2, 3)
+    game.minion(41, 1, 6, 1, 4)
+    game.minion(42, 2, 6, 0, 4)
+    found = offered(game, "option 1 type=POWER mainEntity=[name=Yeti id=31 zone=HAND] error=NONE",
+                    "option 2 type=POWER mainEntity=[name=Wall id=40 zone=PLAY] error=NONE",
+                    "target 0 entity=[name=Wall id=42 zone=PLAY] error=NONE")
+    # Searching needs a known deck; here only the wording is tested.
+    found.search = dict(Tokens=found.sample["State"]["Tokens"])
+    yeti, attack, end = range(3)
+    action = found.sample["Actions"][attack]
+    plan = found.line(dict(index=yeti, position=1, mode="search", moves={"0": .5, "1": .46, "2": .3}, line=[
+        dict(type=0, source=3, target=-1, choose=-1, position=1),
+        dict(type=1, source=action["SourceTokenIdx"], target=action["TargetTokenIdx"], choose=-1, position=-1),
+        dict(type=1, source=0, target=2, choose=-1, position=-1),
+        dict(type=5, source=-1, target=-1, choose=-1, position=-1)], replies=[["T_3", .5]], damage=3))
+    assert [step.action for step in plan.steps] == ["play", "attack"] and plan.more
+    left, right = (found.names[i] for i, t in enumerate(found.sample["State"]["Tokens"][:len(found.names)]) if t["Zone"] == 4)
+    assert plan.steps[0].note.endswith(f"between {left} and {right}")
+    assert plan._move == ((3, 0, 1), None, (1, 2))
+    assert [round(change, 2) for _, change in plan.others] == [-.04, -.2]
+    assert plan.replies == [("T_3", .5)] and plan.reply_damage == 3 and not plan.lethal
+
+
+def test_their_hand_says_only_what_both_players_know():
+    game = Game()
+    game.entity(60, 2, 0, "DECK")
+    game.start().format_type = "FT_STANDARD"
+    game.tag(60, "ZONE", "HAND")
+    game.entity(61, 2, 0, "HAND", DISPLAYED_CREATOR=42)
+    game.minion(42, 2, 6, 0, 4)
+    game.hand(30, 3, 1)
+    found = offered(game, "option 1 type=POWER mainEntity=[name=Bolt id=30 zone=HAND] error=NONE",
+                    "target 0 entity=[name=Hero id=5 zone=PLAY] error=NONE")
+    drawn, made = [t for t in found.sample["State"]["Tokens"] if t["CardId"] == mira.HAND]
+    assert drawn["Attrs"][3] == 1 and drawn["CompIds"] == ["", ""]
+    assert made["CompIds"] == ["", "T_6"] and made["Attrs"][13] == 0
+
+
+def test_plays_and_spells_reach_the_network():
+    game = standard()
+    game.hand(30, 3, 1)
+    game.hand(33, 3, 1)
+    game.tag(33, "JUST_PLAYED", 1)
+    game.tag(33, "ZONE", "GRAVEYARD")
+    found = offered(game, "option 1 type=POWER mainEntity=[name=Bolt id=30 zone=HAND] error=NONE",
+                    "target 0 entity=[name=Hero id=5 zone=PLAY] error=NONE")
+    state = found.sample["State"]
+    assert game.state.plays == [(9, 1, 33)]
+    assert state["Tokens"][0]["Attrs"][24] == .1  # one spell cast
+    assert "GLOBAL_SPELLS_PLAYED" in [t["CardId"] for t in state["Tokens"]]
+    assert state["Dense128"][64:66] == [1, 1]  # both can reach ten mana
+
+
+def test_skins_seen_in_real_matches():
+    assert mira.model_id("HERO_04fbp") == "CS2_101"
+    assert {mira.model_id(card) for card in ("TIME_COIN1", "EDR_COIN2", "COIN_X", "GAME_005")} == {"GAME_005"}
+
+
+def test_mulligan_answers_keep_the_order_on_screen():
+    sample = dict(State=dict(Turn=1))
+    hand = mira.Mulligan(sample, [(3, "A", "Yeti"), (4, "B", "Bolt"), (5, "A", "Yeti")], [2, 0, 1], "MAGE")
+    plan = hand.advice(mira.Judgement(keep=[.97, .1, .2]))
+    assert [(s.action, s.card, s.note) for s in plan.steps] == [
+        ("keep", "Yeti", "Mira: 97% sure"), ("toss", "Bolt", "Mira: 90% sure"), ("toss", "Yeti", "Mira: 80% sure")]
+    assert plan._verdicts == [True, False, False]

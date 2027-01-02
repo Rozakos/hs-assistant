@@ -50,7 +50,7 @@ def main():
     times, picks = [], []
     for _, request in found:
         start = time.perf_counter()
-        picks.append(policy.choose(request))
+        picks.append(policy.judge(request).index)
         times.append(time.perf_counter() - start)
     print(f"{len(found)} positions on the {policy.device}, network median {statistics.median(times)*1000:.0f} ms, worst {max(times)*1000:.0f} ms")
     search = [(turn, r, p) for (turn, r), p in zip(found, picks) if r.search]

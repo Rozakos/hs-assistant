@@ -43,7 +43,7 @@ PLAYER_RE = re.compile(r"^Player EntityID=(?P<id>\d+) PlayerID=(?P<player_id>\d+
 GAME_ENTITY_RE = re.compile(r"^GameEntity EntityID=(?P<id>\d+)")
 # The game prints every move it would accept right now, with the reason it
 # refuses the others. This is the authority on what is legal.
-OPTION_RE = re.compile(r"^option \d+ type=(?P<type>\w+) mainEntity=(?P<entity>.*?) error=(?P<error>\w+)")
+OPTION_RE = re.compile(r"^option (?P<number>\d+) type=(?P<type>\w+) mainEntity=(?P<entity>.*?) error=(?P<error>\w+)")
 SUB_OPTION_RE = re.compile(r"^subOption \d+ entity=(?P<entity>.*?) error=(?P<error>\w+)")
 TARGET_RE = re.compile(r"^target \d+ entity=(?P<entity>.*?) error=(?P<error>\w+)")
 # UNKNOWN ENTITY nests brackets, which ENTITY_RE cannot span.
@@ -51,6 +51,7 @@ ENTITY_ID_RE = re.compile(r" id=(\d+) zone=")
 CHOICES_RE = re.compile(r"^id=(?P<id>\d+) .*ChoiceType=(?P<type>\w+) CountMin=(?P<min>\d+) CountMax=(?P<max>\d+)")
 CHOICE_ITEM_RE = re.compile(r"^(?P<kind>Source|Entities\[\d+\])=(?P<entity>.*)$")
 CHOICE_ID_RE = re.compile(r"^id=(\d+)\b")
+SENT_RE = re.compile(r"selectedOption=(\d+) selectedSubOption=(-?\d+) selectedTarget=(\d+)")
 BLOCK_START_RE = re.compile(r"^BLOCK_START BlockType=(?P<block_type>\w+) Entity=(?P<entity>.+?) EffectCardId=")
 PLAYER_NAME_RE = re.compile(r"PlayerID=(?P<player_id>\d+), PlayerName=(?P<name>.+?)\s*$")
 
@@ -123,6 +124,9 @@ class Event:
     options: dict[int, Option] | None = None
     choices: list[EntityRef] = field(default_factory=list)
     """Cards offered by a Discover; entity is the card that offers them."""
+    sub: int = -1
+    """kind "sent": which half of a Choose One card was played, from zero."""
+    target: int | None = None
 
 
 class PowerLogParser:
@@ -138,6 +142,7 @@ class PowerLogParser:
         self._options: dict[int, Option] | None = None
         self._option: Option | None = None
         self._parent: Option | None = None  # whose subOptions are being read
+        self._listed: dict[int, int] = {}  # option number -> entity, until the move is sent
         self._choice: Event | None = None
         self._sent_choices = -1
         # How much of the open block has been handed out already.
@@ -149,6 +154,7 @@ class PowerLogParser:
         if content.startswith("id="):
             events = self._flush()
             self._options, self._option = {}, None
+            self._listed = {}
             return events
         if self._options is None:
             return []
@@ -173,9 +179,11 @@ class PowerLogParser:
             if (match["type"] == "END_TURN" and not match["entity"]
                     and match["error"] in ("NONE", "INVALID")):
                 self._options[0] = Option(0)  # No source entity for End Turn.
+                self._listed[int(match["number"])] = 0
             elif match["type"] == "POWER" and found:
                 self._option = self._parent = Option(int(found[1]), match["error"])
                 self._options[self._option.entity_id] = self._option
+                self._listed[int(match["number"])] = self._option.entity_id
             return []
         match = TARGET_RE.match(content)
         if match and self._option is not None:
@@ -222,6 +230,14 @@ class PowerLogParser:
 
         if method == "GameState.DebugPrintEntityChoices":
             return self._feed_choices(body)
+
+        if method == "GameState.SendOption":
+            found = SENT_RE.search(body)
+            source = self._listed.get(int(found[1])) if found else None
+            events = self._flush()
+            if source is not None:
+                events.append(Event(kind="sent", entity_id=source, sub=int(found[2]), target=int(found[3]) or None))
+            return events
 
         if method in ("GameState.SendChoices", "GameState.DebugPrintEntitiesChosen"):
             found = CHOICE_ID_RE.match(body.strip())

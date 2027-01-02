@@ -44,6 +44,8 @@ class Card:
     text: str
     collectible: bool
     mechanics: frozenset = frozenset()
+    race: str = ""
+    school: str = ""
 
     def short(self) -> str:
         """One-line form used in prompts, e.g. '(3) Fireball'."""
@@ -92,6 +94,8 @@ class CardDB:
                 text=raw.get("text", "") or "",
                 collectible=bool(raw.get("collectible")),
                 mechanics=frozenset(raw.get("mechanics") or ()),
+                race=raw.get("race") or "",
+                school=raw.get("spellSchool") or "",
             )
             self._by_card_id[card_id] = card
             self._by_dbf_id[card.dbf_id] = card

@@ -62,16 +62,35 @@ Queue for a game and it picks up your deck automatically. What you get:
 estimates from public statistics, not knowledge.
 
 The text box takes a specific question — *"do I have lethal?"* — when you want
-something other than the default line.
+something other than the default line. It is there only without Mira, which is not
+a language model and has nothing to say to typed questions.
 
 ### Mira (optional local HearthMagician advice)
 
 With HearthMagician installed, check **Auto Mira** for a new suggestion after
-each move on your Standard turns. Set `"mira_auto": true` in config.json to start
-with it checked. **Mira** also requests one move manually. The first request
-loads the model. The quick plan stays visible while Mira runs, and a confirmed lethal
-keeps priority. If the board or legal moves change, the assistant drops the
-old answer.
+each move on your Standard turns, and for your opening hand. Set
+`"mira_auto": true` in config.json to start with it checked. **Ask Mira** requests
+one by hand. The first request loads the model. The quick plan stays visible while
+Mira runs, and a confirmed lethal keeps priority. If the board or legal moves
+change, the assistant drops the old answer.
+
+What she adds to the panel:
+
+- **Chance to win**, how it moved since your last turn, and its line over the match.
+- **The whole turn** as steps, the first one bright. "Then look again" means the
+  turn goes on with a card that is not known yet.
+- **Other first moves** and how much chance to win each would cost.
+- **Where a minion goes**, in words and as a green mark in the gap on the board.
+- **They may answer with**: the cards that came up most in her simulated replies,
+  and the damage you would take on average.
+- **Mira's guess** at the face-down cards in their hand. Modest: over recorded
+  matches her first guess was right 15% of the time, one of six 30%.
+- **Mulligan** card by card, averaged over the decks that class plays.
+- **Match review** at the end: the moves that cost 3% or more. Only moves the
+  search looked at are counted.
+
+The chance to win is the network's own estimate. The search's figure runs too high,
+so it is used only to compare moves with each other.
 
 To enable the button on another PC, put the official `ema1301.pt` release in
 the trusted HearthMagician checkout's `weights` folder, install its
@@ -80,9 +99,9 @@ the trusted HearthMagician checkout's `weights` folder, install its
 The assistant imports Python code from that checkout and verifies the model
 checksum. The offline browser server can be closed.
 
-The first suggestion uses the 37.2.2 direct policy with an approximate encoding
-of visible entities and legal targets. It skips unsupported choices and leaves
-missing features at zero.
+The first suggestion uses the 37.2.2 direct policy on an encoding of what you can
+see: both boards, hands, effects, secrets, and what was played before. It skips
+unsupported choices and leaves features the log does not show at zero.
 
 **Graphics card.** `"mira_device"` is `"auto"`: Mira uses the graphics card when
 torch can, else the processor; `"cpu"` and `"gpu"` force one. `start.bat` prefers
@@ -101,13 +120,14 @@ Discover and other "pick one" screens get direct advice (no search), and each ha
 of a Choose One card is a move of its own. Titans are not covered: the simulator
 has none, and none are in Standard.
 
-With `"mira_legend": true`, the local coach worker can refine that move with
-HearthMagician's Legend preset (whole-turn search and 16 sampled replies).
-This requires the modified HearthMagician checkout with `exp/Coach.cs` and
-the stdin branch in `AutoStonePlay.cs`. Build `exp/Experiment.csproj` in Release
+With `"mira_legend": true`, the local coach worker refines that move with
+HearthMagician's Legend preset (whole-turn search and sampled replies, twice as
+many on a graphics card). Without it there is no turn plan, no other moves, no
+answers and no review. This requires the HearthMagician checkout changed as
+`tools/hearthmagician/README.md` says. Build `exp/Experiment.csproj` in Release
 with output `exp/bin/Coach` using the SDK at `%USERPROFILE%\.dotnet\hearthmagician`.
 The assistant checks the result against the current position before displaying it.
-It shows one move at a time. Search skips weapons, secrets, locations, unmatched
+Search skips weapons, secrets, locations, unmatched
 deck counts and positions whose tracked actions cannot be reproduced. Reconstructed
 positions approximate history, buffs and hidden information. The simulator uses
 class-matched deck templates and the tracked remaining cards. One worker process
@@ -119,8 +139,8 @@ changes. See `state/app.log` for results and failures.
 
 Marks on the game: a green ring on what to use, a gold arrow and ring on the
 target, the card's place in hand, and PLAY when there is nothing to aim at.
-PICK marks the card to take from a Discover. Mira does not choose where a minion
-goes. `python tools/preview_marks.py DIR`
+PICK marks the card to take from a Discover. A green bar between your minions is
+where a new one goes. `python tools/preview_marks.py DIR`
 renders the marks over a sketch of the board.
 
 ### Coach mode

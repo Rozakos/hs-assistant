@@ -146,8 +146,8 @@ class InGameOverlay:
         self.canvas.create_text(cx + 3, cy + 3, text=label, fill=SHADOW, font=font)
         self.canvas.create_text(cx, cy, text=label, fill=colour, font=font)
 
-    def show_move(self, source, target=None):
-        """Outline the acting entity and point to its legal target."""
+    def show_move(self, source, target=None, place=None):
+        """Outline the acting entity and point to its legal target, or the gap it goes in."""
         game = _user32.FindWindowW(None, "Hearthstone")
         if not game or _user32.GetForegroundWindow() != game or not self._follow_game():
             self.hide()
@@ -158,12 +158,12 @@ class InGameOverlay:
         if not start or (target and not end):
             self.hide()
             return
-        if not self._begin("move", source, target):
+        if not self._begin("move", source, target, place):
             return
-        self.draw_move(source, target, width, height)
+        self.draw_move(source, target, width, height, place)
         self._reveal()
 
-    def draw_move(self, source, target, width, height):
+    def draw_move(self, source, target, width, height, place=None):
         """The picture itself, for a client area of this size."""
         start = geometry.move_point(*source, width, height)
         end = geometry.move_point(*target, width, height) if target else None
@@ -190,6 +190,13 @@ class InGameOverlay:
                     self.canvas.create_line(*line, fill=color, width=weight, arrow=tk.LAST,
                                             arrowshape=(5*stroke, 6*stroke, 2*stroke))
             ring(end, aim, gold)
+        if place:
+            x, y = geometry.gap_point(*place, width, height)
+            half, head = round(70*scale), round(16*scale)
+            self.canvas.create_line(x, y-half, x, y+half, fill=SHADOW, width=stroke+6, capstyle="round")
+            self.canvas.create_line(x, y-half, x, y+half, fill=mint, width=stroke, capstyle="round")
+            self.canvas.create_polygon(x-head, y+half+head, x+head, y+half+head, x, y+half-head//2,
+                                       fill=mint, outline=SHADOW, width=2)
         ring(start, radius, mint)
         if source[0] in (3, 4, 8):
             x, y = start

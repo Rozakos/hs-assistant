@@ -47,7 +47,7 @@ def sketch(canvas, width, height, hand, mine, theirs):
         canvas.create_text(px+.025*u, py+.03*u, text=f"card {slot+1}", font=("TkDefaultFont", -round(.018*u)))
 
 
-def render(root, path, width, height, source, target=None, hand=5, mine=3, theirs=3):
+def render(root, path, width, height, source, target=None, hand=5, mine=3, theirs=3, place=None):
     window = tk.Toplevel(root)
     window.overrideredirect(True)
     window.geometry(f"{width}x{height}+0+0")
@@ -56,7 +56,7 @@ def render(root, path, width, height, source, target=None, hand=5, mine=3, their
     sketch(canvas, width, height, hand, mine, theirs)
     marks = InGameOverlay.__new__(InGameOverlay)
     marks.canvas = canvas
-    marks.draw_move(source, target, width, height)
+    marks.draw_move(source, target, width, height, place)
     window.lift()
     for _ in range(5):
         root.update()
@@ -67,6 +67,8 @@ def render(root, path, width, height, source, target=None, hand=5, mine=3, their
 
 
 SCENES = {
+    "place_between": dict(source=(3, 1, 5), place=(1, 3)),
+    "place_right": dict(source=(3, 4, 5), target=(5, 0, 3), place=(3, 3)),
     "attack_face": dict(source=(4, 0, 3), target=(2, 0, 1)),
     "attack_minion_7v7": dict(source=(4, 6, 7), target=(5, 0, 7), mine=7, theirs=7),
     "hero_attack": dict(source=(1, 0, 1), target=(5, 1, 3)),

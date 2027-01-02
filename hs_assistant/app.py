@@ -15,7 +15,7 @@ import queue
 import threading
 import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from . import cards, logconfig, mira, plan as plan_mod, snapshot
@@ -50,6 +50,7 @@ SLICE_SECONDS = 0.008
 CHUNK_BYTES = 32 * 1024
 FLUSH_AFTER = 0.3    # log quiet this long: emit the entity still being collected
 SETTLE_AFTER = 0.8   # board unchanged this long before auto mode asks
+COSTLY = 0.03        # chance to win a move must give away to be worth a mention
 
 
 @dataclass
@@ -147,6 +148,13 @@ class Assistant:
         self._mira_shown = None
         self._mira_checked = None
         self._mira_broken = False
+        self._mira_searched = None
+        """(request, answer) of the last finished search, to hold the next move against."""
+        self._their_cards: list = []
+        self._win_history: list[tuple[int, float]] = []
+        self._costly: list[tuple[float, int, plan_mod.Step, str]] = []
+        self._judged_moves = 0
+        self._rates: dict[str, float] | None = None
         self._legend = None
         self._search_results = queue.SimpleQueue()
         self._search_ticket = 0
@@ -337,10 +345,40 @@ class Assistant:
             for event in produce(line):
                 if event.kind == "create_game":
                     self._games += 1
+                elif event.kind == "sent" and self._mira_searched:
+                    self._review_move(event)
                 self.state.apply(event)
                 self._applied += 1
         except Exception:
             log.error("could not apply a log line", exc_info=True)
+
+    def _review_move(self, event) -> None:
+        """Hold the move just made against the search, before the board changes."""
+        (request, found), self._mira_searched = self._mira_searched, None
+        if request != mira.decision(self.state, self.deck_watcher.deck):
+            return
+        played = request.find(event.entity_id, event.target, event.sub)
+        wins = {int(k): v for k, v in (found.get("moves") or {}).items()}
+        best = found["index"]
+        if played is None or best not in wins or not (played in wins or request.same(played, best)):
+            return  # the search never looked at it, so there is nothing honest to say
+        self._judged_moves += 1
+        loss = 0 if request.same(played, best) else wins[best] - wins[played]
+        if loss >= COSTLY:
+            self._costly.append((loss, (self.state.turn + 1) // 2, request.steps[played], request.label(best)))
+
+    def _review(self) -> plan_mod.Plan | None:
+        """The moves that cost the most, once the match is over."""
+        if not self._judged_moves:
+            return None
+        worst = sorted(self._costly, key=lambda row: -row[0])[:4]
+        count = f"{self._judged_moves} move{'s' if self._judged_moves != 1 else ''} checked"
+        if not worst:
+            return plan_mod.Plan(summary=f"No costly move found ({count})", source="review")
+        return plan_mod.Plan(
+            summary=f"Your costliest moves ({count})", source="review",
+            steps=[replace(played, note=f"Turn {turn}, about {loss:.0%} worse than: {best}")
+                   for loss, turn, played, best in sorted(worst, key=lambda row: row[1])])
 
     # -- refresh (only when the game state changed) ------------------------
 
@@ -459,15 +497,42 @@ class Assistant:
         )
         show_hand = getattr(self.overlay, "set_opponent_hand", None)
         if show_hand is not None:
-            slots = predict.hand_slots(self.state)
+            slots = self._with_guesses(predict.hand_slots(self.state))
             self._set_if_changed("opponent hand", slots, lambda: show_hand(slots))
         show_guesses = getattr(self.overlay, "set_prediction", None)
         if show_guesses is not None:
             guesses = list(getattr(self.matchup, "guesses", []))
             note = getattr(self.matchup, "note", "")
+            rate = self._deck_rates().get(guesses[0][0]) if guesses else None
+            if rate:
+                note = " · ".join(filter(None, (note, f"This deck wins {rate:.0f}% of its ladder games")))
             self._set_if_changed(
                 "prediction", (guesses, note), lambda: show_guesses(guesses, note)
             )
+
+    def _deck_rates(self) -> dict[str, float]:
+        if self._mira_policy is None:
+            return {}
+        if self._rates is None:
+            try:
+                self._rates = self._mira_policy.win_rates()
+            except Exception:
+                log.warning("no deck win rates", exc_info=True)
+                self._rates = {}
+        return self._rates
+
+    def _with_guesses(self, slots: list[dict]) -> list[dict]:
+        """Adds what Mira thinks the face-down cards are."""
+        if len(slots) != len(self._their_cards):
+            return slots  # the guesses are for an earlier hand
+        for slot, likely in zip(slots, self._their_cards):
+            if not (slot["known"] or slot["coin"]):
+                slot["guesses"] = [(self._name(card), chance) for card, chance in likely[:3] if self._name(card)]
+        return slots
+
+    def _name(self, card_id: str) -> str:
+        card = self.card_db.by_card_id(card_id)
+        return card.name if card else ""
 
     def _refresh_opponent_panel(self) -> None:
         """Show what they're still holding, then what they've already spent.
@@ -539,6 +604,10 @@ class Assistant:
         self.matchup = Matchup()
         self.matcher.reload()
         self._show_plan(None)
+        self._mira_searched = None
+        self._their_cards, self._win_history, self._costly = [], [], []
+        self._judged_moves = 0
+        self._show_win()
         if self.config.capture_enabled and not self.state.game_over:
             self.capture.start_session("game")
         self.overlay.set_status("Game started", "good")
@@ -546,7 +615,7 @@ class Assistant:
 
     def _on_game_end(self) -> None:
         self._cancel_request()
-        self._show_plan(None)
+        self._show_plan(self._review())
         result = self.state.result or "ended"
         level = {"WON": "good", "LOST": "bad"}.get(result, "dim")
         self.overlay.set_status(f"Game {result.lower()}", level)
@@ -607,7 +676,7 @@ class Assistant:
             self._plan is None or self._plan.source == "local"
         )
         if self._plan and self._plan.source == "mira":
-            if self._mira_shown != mira.decision(state, self.deck_watcher.deck):
+            if self._mira_shown != self._mira_now():
                 self._show_plan(None)
                 moved = True
         if not (moved or better_data) or planner is None or not (local or mulligan):
@@ -685,7 +754,7 @@ class Assistant:
                 self.ingame.show_move(*move)
                 self._marks_shown = True
             return
-        if not self.state.in_mulligan or self.state.game_over:
+        if not self.state.mulligan_open or self.state.game_over:
             if self._marks_shown:
                 self.ingame.hide()
                 self._marks_shown = False
@@ -695,12 +764,19 @@ class Assistant:
             return
         self._next_marks = self.clock() + 1.0  # follows the window if it moves
 
+        offered = [c.name if c else "" for c in self.state.mulligan_hand()]
+        verdicts = getattr(self._plan, "_verdicts", None)
+        if verdicts is not None:  # one per card, so two copies can differ
+            if len(verdicts) == len(offered):
+                self.ingame.show_mulligan(verdicts)
+                self._marks_shown = True
+            return
+
         verdicts_by_name = {
             step.card: (step.action == "keep")
             for step in self._plan.steps
             if step.action in plan_mod.MULLIGAN_ACTIONS
         }
-        offered = [c.name if c else "" for c in self.state.mulligan_hand()]
         marks = [verdicts_by_name.get(name) for name in offered]
         if not marks or any(m is None for m in marks):
             return  # plan doesn't cover this hand -- probably stale
@@ -709,6 +785,11 @@ class Assistant:
         self._marks_shown = True
 
     # -- advice ------------------------------------------------------------
+
+    def _mira_now(self):
+        """What Mira can be asked at this moment: the opening hand or a move."""
+        ask = mira.mulligan if self.state.in_mulligan else mira.decision
+        return ask(self.state, self.deck_watcher.deck)
 
     def _auto_mira(self):
         if not (self.config.hearthmagician_dir and self.config.mira_auto and self._live()) or self._mira_broken:
@@ -720,7 +801,7 @@ class Assistant:
         self._mira_checked = self._rendered
         if self._plan and (self._plan.lethal or self._plan.source != "local"):
             return
-        request = mira.decision(self.state, self.deck_watcher.deck)
+        request = self._mira_now()
         if request:
             self._start_mira(request)
 
@@ -728,7 +809,7 @@ class Assistant:
         if self._mira_pending is not None or self._request is not None:
             self.overlay.set_status("Waiting for advice", "dim")
             return
-        request = None if self.catching_up else mira.decision(self.state, self.deck_watcher.deck)
+        request = None if self.catching_up else self._mira_now()
         if request is None:
             self.overlay.set_status("Mira needs legal moves on your Standard turn", "warn")
             return
@@ -748,7 +829,7 @@ class Assistant:
                 if self._mira_policy is None:
                     self._mira_policy = mira.Policy(Path(self.config.hearthmagician_dir),
                                                      self.config.mira_device)
-                self._mira_results.put(self._mira_policy.choose(request))
+                self._mira_results.put(self._mira_policy.judge(request))
             except Exception:
                 log.exception("Mira inference failed")
                 self._mira_results.put(None)
@@ -758,45 +839,57 @@ class Assistant:
     def _pump_mira(self):
         if self._mira_pending is None or self._mira_results.empty():
             return
-        index = self._mira_results.get()
+        judged = self._mira_results.get()
         game, request, previous = self._mira_pending
         self._mira_pending = None
         replaced = (self._plan is not previous and self._plan is not None
                     and (self._plan.lethal or self._plan.source != "local"))
-        if index is None:
+        if judged is None:
             # Without a model, every further move would try to load it again.
             self._mira_broken = self._mira_policy is None
             self.overlay.set_status("Mira unavailable — see state/app.log", "warn")
-        elif (game != self._games or replaced or self._request
-                or request != mira.decision(self.state, self.deck_watcher.deck)):
+        elif game != self._games or replaced or self._request or request != self._mira_now():
             self.overlay.set_status("Position changed — ask Mira again", "dim")
         else:
             self._mira_shown = request
             log.info("Mira verified current legal move on turn %d among %d candidates",
                      self.state.turn, len(request.steps))
-            self._show_plan(request.plan(index))
-            self.overlay.set_status(f"Mira · one move · local {'GPU' if self._mira_policy.device == 'cuda' else 'CPU'}", "good")
+            self._show_plan(request.advice(judged))
+            where = "GPU" if self._mira_policy.device == "cuda" else "CPU"
+            self.overlay.set_status(f"Mira · local {where}", "good")
+            self._their_cards = judged.hand
+            if judged.win is not None:
+                self._win_history.append((self.state.turn, judged.win))
+                self._show_win()
+            self._step("prediction", self._refresh_matchup)
             if request.search and self.config.mira_legend:
                 if self._legend is None:
                     self._legend = mira.Legend(self._mira_policy.search_server, self._search_results.put)
                 self._legend.submit(self._search_ticket, self._games, request)
+                self.overlay.set_status(f"Mira · local {where} · thinking further", "good")
+
+    def _show_win(self) -> None:
+        show = getattr(self.overlay, "set_win", None)
+        if show is not None:
+            show(list(self._win_history))
 
     def _pump_search(self):
         if self._search_results.empty():
             return
-        ticket, game, request, move = self._search_results.get()
-        if move is None:
+        ticket, game, request, found = self._search_results.get()
+        if found is None:
             if ticket == self._search_ticket and self._plan and self._plan.source == "mira":
                 self.overlay.set_status("Legend failed — showing Mira's move", "warn")
             return
         if (ticket != self._search_ticket or game != self._games or self._request
-                or not self._plan or self._plan.source != "mira"
-                or request != mira.decision(self.state, self.deck_watcher.deck)):
+                or not self._plan or self._plan.source != "mira" or request != self._mira_now()):
             return
-        plan = request.plan(move["index"])
+        self._mira_searched = request, found
+        plan = request.line(found)
+        plan.replies = [(name, share) for card, share in plan.replies if (name := self._name(card))]
         self._show_plan(plan)
-        self.overlay.set_status("Legend · checked against legal moves", "good")
-        log.info("Legend %s verified on turn %d", move["mode"], self.state.turn)
+        self.overlay.set_status("Legend · whole turn checked", "good")
+        log.info("Legend %s verified on turn %d", found["mode"], self.state.turn)
 
     def request_advice(self, question: str) -> None:
         if self._request is not None:

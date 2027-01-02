@@ -188,6 +188,7 @@ class Overlay:
         self._hand: tuple = ()
         self._hand_hits: list[tuple[int, int, str]] = []
         self._hand_refs: list = []
+        self._win: list[tuple[int, float]] = []
         self._vitals_key: tuple | None = None
         self._vitals: dict | None = None
         self._last: dict[str, object] = {}
@@ -268,38 +269,43 @@ class Overlay:
         self.vitals_canvas.grid_configure(pady=(T.PAD, 0))
         self.vitals_canvas.grid_remove()
 
-        self.banner = canvas(1)
+        self.win_canvas = canvas(1)
+        self.win_canvas.configure(height=2 * f.small.metrics("linespace") + 22)
+        self.win_canvas.grid_configure(pady=(2, 0))
+        self.win_canvas.grid_remove()
+
+        self.banner = canvas(2)
         self.banner.configure(height=f.banner.metrics("linespace") + 14, bg=T.LETHAL_BG)
         self.banner.grid_configure(pady=(T.PAD, 0))
         self.banner.grid_remove()
 
         self.status = tk.Label(body, text="Starting...", bg=T.BG, fg=T.FG_DIM, font=f.small,
                                anchor="w", justify="left", pady=2)
-        place(self.status, 2, pady=(4, 0))
+        place(self.status, 3, pady=(4, 0))
         self.matchup = tk.Label(body, text="No game in progress", bg=T.BG, fg=T.FG,
                                 font=f.body_bold, anchor="w", justify="left")
-        place(self.matchup, 3)
+        place(self.matchup, 4)
 
         # The plan sits directly under the matchup: it is what you read while
         # the turn timer runs, so it must never be pushed below the fold by the
         # expanding deck lists.
         plan_bar = self._section("THIS TURN")
-        place(plan_bar, 4)
+        place(plan_bar, 5)
         self.plan_source = tk.Label(plan_bar, text="", bg=T.BG, fg=T.FG_DIM, font=f.small_bold)
         self.plan_source.pack(side="right")
-        self.plan_canvas = canvas(5, yscrollincrement=16)
+        self.plan_canvas = canvas(6, yscrollincrement=16)
         self.plan_canvas.configure(height=self.row_h)
 
-        place(self._section("OPPONENT"), 6)
-        self.prediction_canvas = canvas(7)
+        place(self._section("OPPONENT"), 7)
+        self.prediction_canvas = canvas(8)
         self.prediction_canvas.grid_remove()
-        self.hand_canvas = canvas(8)
+        self.hand_canvas = canvas(9)
         self.hand_canvas.grid_configure(pady=(2, 2))
         self.hand_canvas.grid_remove()
-        self.opp_canvas = canvas(9, yscrollincrement=self.list_row_h["opp"])
-        place(self._section("YOUR DECK"), 10)
-        self.deck_canvas = canvas(11, yscrollincrement=self.list_row_h["deck"])
-        for row, name in ((9, "opp"), (11, "deck")):
+        self.opp_canvas = canvas(10, yscrollincrement=self.list_row_h["opp"])
+        place(self._section("YOUR DECK"), 11)
+        self.deck_canvas = canvas(12, yscrollincrement=self.list_row_h["deck"])
+        for row, name in ((10, "opp"), (12, "deck")):
             body.rowconfigure(row, weight=1, minsize=self.list_row_h[name] * 2)
 
         self.advice = tk.Text(
@@ -310,37 +316,16 @@ class Overlay:
         self.advice.configure(state="disabled")
         for tag, colour in T.LEVELS.items():
             self.advice.tag_configure(tag, foreground=colour)
-        place(self.advice, 12, pady=(T.PAD, 0))
+        place(self.advice, 13, pady=(T.PAD, 0))
         self.advice.grid_remove()
 
-        entry_row = tk.Frame(body, bg=T.BG)
-        place(entry_row, 13, pady=(T.PAD, 4))
-        self.question = tk.Entry(
-            entry_row, bg=T.BG_ROW, fg=T.FG, insertbackground=T.FG, relief="flat", font=f.body,
-            highlightthickness=1, highlightbackground=T.LINE, highlightcolor=T.ACCENT,
-        )
-        tk.Button(
-            entry_row, text="Ask", command=self._ask, bg=T.ACCENT, fg=T.INK,
-            activebackground=T.ACCENT, relief="flat", bd=0, highlightthickness=0,
-            font=f.body_bold, width=6, cursor="hand2", takefocus=0,
-        ).pack(side="right", fill="y")
-        if self.on_mira:
-            tk.Button(
-                entry_row, text="Mira", command=self.on_mira, bg=T.BG_ROW, fg=T.ACCENT,
-                activebackground=T.ACCENT, relief="flat", bd=0, highlightthickness=0,
-                font=f.body_bold, width=6, cursor="hand2", takefocus=0,
-            ).pack(side="right", fill="y", padx=(0, 4))
-        self.question.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
-        self.question.bind("<Return>", lambda _event: self._ask())
-        self._hint = tk.Label(self.question, text=ASK_HINT, bg=T.BG_ROW, fg=T.FG_FAINT,
-                              font=f.body, cursor="xterm", bd=0, padx=0, pady=0)
-        self._hint.bind("<Button-1>", lambda _event: self.question.focus_set())
-        self.question.bind("<FocusIn>", lambda _event: self._hint.place_forget())
-        self.question.bind("<FocusOut>", lambda _event: self._show_hint())
-        self._show_hint()
+        # Mira is not a language model: with it on there is nothing to type to.
+        self.question = None
+        if not self.on_mira:
+            self._build_chat(body, place)
 
         footer = tk.Frame(body, bg=T.BG)
-        place(footer, 14, pady=(0, T.PAD))
+        place(footer, 15, pady=(T.PAD if self.on_mira else 0, T.PAD))
         self.auto_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             footer, text="Auto Mira" if self.on_mira else "Auto-advise each turn", variable=self.auto_var,
@@ -350,6 +335,12 @@ class Overlay:
         ).pack(side="left")
         self.usage = tk.Label(footer, text="", bg=T.BG, fg=T.FG_DIM, font=f.small)
         self.usage.pack(side="right")
+        if self.on_mira:
+            tk.Button(
+                footer, text="Ask Mira", command=self.on_mira, bg=T.BG_ROW, fg=T.ACCENT,
+                activebackground=T.ACCENT, relief="flat", bd=0, highlightthickness=0,
+                font=f.small_bold, padx=12, pady=4, cursor="hand2", takefocus=0,
+            ).pack(side="right")
 
         for name, target in (("deck", self.deck_canvas), ("opp", self.opp_canvas),
                              ("plan", self.plan_canvas), ("hand", self.hand_canvas)):
@@ -359,11 +350,33 @@ class Overlay:
                 target.bind(sequence, self._on_wheel)
         for name, target in (("deck", self.deck_canvas), ("opp", self.opp_canvas)):
             target.bind("<Configure>", lambda _e, n=name: self._draw_list(n))
-        for target in (self.plan_canvas, self.vitals_canvas, self.banner, self.compact,
+        for target in (self.plan_canvas, self.vitals_canvas, self.win_canvas, self.banner, self.compact,
                        self.prediction_canvas, self.hand_canvas):
             target.bind("<Configure>", self._on_canvas_configure, add="+")
         body.bind("<Configure>", self._on_body_configure)
         self._draw_compact()
+
+    def _build_chat(self, body: tk.Frame, place) -> None:
+        f = self.fonts
+        entry_row = tk.Frame(body, bg=T.BG)
+        place(entry_row, 14, pady=(T.PAD, 4))
+        self.question = tk.Entry(
+            entry_row, bg=T.BG_ROW, fg=T.FG, insertbackground=T.FG, relief="flat", font=f.body,
+            highlightthickness=1, highlightbackground=T.LINE, highlightcolor=T.ACCENT,
+        )
+        tk.Button(
+            entry_row, text="Ask", command=self._ask, bg=T.ACCENT, fg=T.INK,
+            activebackground=T.ACCENT, relief="flat", bd=0, highlightthickness=0,
+            font=f.body_bold, width=6, cursor="hand2", takefocus=0,
+        ).pack(side="right", fill="y")
+        self.question.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
+        self.question.bind("<Return>", lambda _event: self._ask())
+        self._hint = tk.Label(self.question, text=ASK_HINT, bg=T.BG_ROW, fg=T.FG_FAINT,
+                              font=f.body, cursor="xterm", bd=0, padx=0, pady=0)
+        self._hint.bind("<Button-1>", lambda _event: self.question.focus_set())
+        self.question.bind("<FocusIn>", lambda _event: self._hint.place_forget())
+        self.question.bind("<FocusOut>", lambda _event: self._show_hint())
+        self._show_hint()
 
     def _section(self, label: str) -> tk.Frame:
         frame = tk.Frame(self.body, bg=T.BG)
@@ -437,6 +450,8 @@ class Overlay:
             self.set_plan(*self._plan)
         elif event.widget is self.vitals_canvas and self._vitals is not None:
             self._draw_vitals(self._vitals)
+        elif event.widget is self.win_canvas:
+            self._draw_win()
         elif event.widget is self.banner:
             self._draw_banner()
         elif event.widget is self.compact:
@@ -635,6 +650,66 @@ class Overlay:
             canvas.create_text(mid, y_damage, fill=T.WARN, font=f.small,
                                text=_ellipsize(" · ".join(extra), f.small, room))
 
+    # -- chance to win -----------------------------------------------------
+
+    def set_win(self, history: list[tuple[int, float]]) -> None:
+        """(turn, chance) for every position judged this match, oldest first."""
+        if history == self._win:
+            return
+        self._win = history
+        if history:
+            self.win_canvas.grid()
+            self._draw_win()
+        else:
+            self.win_canvas.grid_remove()
+        self._draw_compact()
+        self._size_plan()
+
+    def _win_text(self) -> str:
+        return f"{max(1, min(99, round(self._win[-1][1] * 100)))}%" if self._win else ""
+
+    def _draw_win(self) -> None:
+        """The chance now, how it moved since your last turn, and the match so far."""
+        canvas, f = self.win_canvas, self.fonts
+        canvas.delete("all")
+        if not self._win:
+            return
+        width, height = self._width(canvas), int(canvas.cget("height"))
+        small = f.small.metrics("linespace")
+        turn, chance = self._win[-1]
+        colour = T.GOOD if chance >= .55 else T.BAD if chance < .4 else T.WARN
+        text = self._win_text()
+        canvas.create_text(10, height // 2, anchor="w", text=text, fill=colour, font=f.hp)
+        left = 10 + max(f.hp.measure("99%"), f.hp.measure(text)) + 12
+        canvas.create_text(left, 6 + small // 2, anchor="w", text="Chance to win", fill=T.FG, font=f.small_bold)
+        earlier = [c for t, c in self._win if t < turn]
+        if earlier:
+            change = round(chance * 100) - round(earlier[-1] * 100)
+            words = f"{'+' if change > 0 else '−'}{abs(change)} since last turn" if change else "same as last turn"
+        else:
+            words = "Mira's estimate"
+        canvas.create_text(left, 10 + small + small // 2, anchor="w", text=words, font=f.small,
+                           fill=T.GOOD if earlier and change > 0 else T.BAD if earlier and change < 0 else T.FG_DIM)
+
+        # The match so far. The dashed line is an even game.
+        x0, x1, y0, y1 = left + f.small.measure("−99 since last turn") + 16, width - 14, 8, height - 8
+        if x1 - x0 < 50:
+            return
+        points = [c for _, c in self._win][-60:]
+        low, high = min(.3, *points), max(.7, *points)
+
+        def level(c: float) -> float:
+            return y1 - (c - low) / (high - low) * (y1 - y0)
+
+        middle = level(.5)
+        canvas.create_line(x0, middle, x1, middle, fill=T.LINE, dash=(3, 3))
+        step = (x1 - x0) / max(1, len(points) - 1)
+        spots = [(x0 + i * step if len(points) > 1 else x1, level(c)) for i, c in enumerate(points)]
+        if len(spots) > 1:
+            canvas.create_line(*[v for spot in spots for v in spot], fill=T.FG_DIM, width=2)
+        x, y = spots[-1]
+        canvas.create_oval(x - 4, y - 4, x + 4, y + 4, fill=colour, outline=T.BG_PANEL)
+
     # -- card art ----------------------------------------------------------
 
     def _width(self, canvas: tk.Canvas) -> int:
@@ -742,7 +817,7 @@ class Overlay:
             if guesses and header.startswith(guesses[0][0]):
                 header = ""  # the prediction above already says it, bigger
             # An empty list leaves its share of the height to the deck.
-            self.body.rowconfigure(9, weight=1 if rows else 0)
+            self.body.rowconfigure(10, weight=1 if rows else 0)
         width = self._width(canvas)
 
         state = self._lists.get(name)
@@ -932,7 +1007,8 @@ class Overlay:
         """Their hand as small card backs, left to right."""
         key = tuple(
             (str(s.get("known") or ""), int(s.get("held") or 0), bool(s.get("kept")),
-             str(s.get("created_by") or ""), bool(s.get("coin")))
+             str(s.get("created_by") or ""), bool(s.get("coin")),
+             tuple((name, round(chance, 2)) for name, chance in s.get("guesses") or ()))
             for s in slots[:HAND_LIMIT]
         )
         if key == self._hand:
@@ -947,7 +1023,7 @@ class Overlay:
         self._size_plan()
 
     @staticmethod
-    def _describe_slot(known: str, held: int, kept: bool, created_by: str, coin: bool) -> str:
+    def _describe_slot(known: str, held: int, kept: bool, created_by: str, coin: bool, guesses: tuple) -> str:
         name = "The Coin" if coin else known or "Unknown card"
         how = f"Held {held} turn{'s' if held != 1 else ''}" if held else "New this turn"
         if kept:
@@ -955,7 +1031,18 @@ class Overlay:
         lines = [name, how]
         if created_by:
             lines.append(f"Created by {created_by}")
+        if guesses:
+            lines.append("Mira's guess: " + ", ".join(f"{name} {chance:.0%}" for name, chance in guesses))
         return "\n".join(lines)
+
+    def _likely_cards(self) -> list[tuple[str, float]]:
+        """The cards most likely to be somewhere in their hand."""
+        absent: dict[str, float] = {}
+        for slot in self._hand:
+            for name, chance in slot[5]:
+                absent[name] = absent.get(name, 1.) * (1 - chance)
+        found = sorted(((1 - left, name) for name, left in absent.items()), reverse=True)
+        return [(name, chance) for chance, name in found if chance >= .15][:3]
 
     def _draw_hand(self) -> None:
         canvas, f = self.hand_canvas, self.fonts
@@ -976,7 +1063,12 @@ class Overlay:
             wide = max(pitch, min(84, (width - 8 - plain * (len(self._hand) - named)) // named))
         else:
             plain = wide = pitch
-        canvas.configure(height=top + card_h + 4)
+        likely = self._likely_cards()
+        canvas.configure(height=top + card_h + 4 + (small + 4 if likely else 0))
+        if likely:
+            text = "Mira's guess: " + ", ".join(f"{name} {chance:.0%}" for name, chance in likely)
+            canvas.create_text(8, top + card_h + 4 + small // 2, anchor="w", font=f.small, fill=T.FG_DIM,
+                               text=_ellipsize(text, f.small, width - 16))
         canvas.create_text(8, 3 + small // 2, anchor="w", font=f.small_bold, fill=T.FG_DIM,
                            text=f"THEIR HAND  {len(self._hand)}")
         canvas.create_text(width - 8, 3 + small // 2, anchor="e", font=f.small, fill=T.FG_FAINT,
@@ -985,7 +1077,7 @@ class Overlay:
 
         left = 4
         for slot in self._hand:
-            known, held, kept, created_by, coin = slot
+            known, held, kept, created_by, coin, _ = slot
             step = wide if known and not coin else plain
             x, card_w = left + 2, step - 4
             left += step
@@ -1043,7 +1135,7 @@ class Overlay:
             key = (
                 status, plan.summary, tuple(plan.watch_for),
                 getattr(plan, "source", "claude"), bool(getattr(plan, "lethal", False)),
-                plan.mana_spent,
+                plan.mana_spent, plan.more, tuple(plan.others[:3]), tuple(plan.replies[:3]), plan.reply_damage,
                 tuple((s.action, s.card, s.target, s.note) for s in plan.steps),
             )
         first_lookup = self._plan is None
@@ -1088,6 +1180,8 @@ class Overlay:
         source = "QUICK PLAN" if local else "CLAUDE"
         if getattr(plan, "source", "") == "mira":
             source = "MIRA"
+        elif getattr(plan, "source", "") == "review":
+            source = "MATCH REVIEW"
         if plan.mana_spent:
             source = f"{plan.mana_spent} mana  ·  {source}"
         self.plan_source.configure(text=source, fg=T.FG_DIM if local else T.ACCENT)
@@ -1116,7 +1210,9 @@ class Overlay:
             y += 8
 
         for index, step in enumerate(plan.steps, start=1):
-            y = self._draw_step(index, step, card_lookup, y, width, status == "stale")
+            y = self._draw_step(index, step, card_lookup, y, width, status == "stale",
+                                later=plan.source == "mira" and index > 1 and step.action not in ("keep", "toss"))
+        y = self._draw_outlook(plan, y, width)
 
         if plan.watch_for:
             y += 4
@@ -1130,7 +1226,41 @@ class Overlay:
         self._plan_content = y
         self._size_plan()
 
-    def _draw_step(self, index: int, step, card_lookup, y: int, width: int, stale: bool) -> int:
+    def _draw_outlook(self, plan, y: int, width: int) -> int:
+        """Under the steps: what follows, what else was good, what they may do."""
+        canvas, f = self.plan_canvas, self.fonts
+        line = f.note.metrics("linespace")
+
+        def write(text: str, colour: str, lines: int = 2) -> None:
+            nonlocal y
+            for part in _wrap(text, f.note, width - 20, lines):
+                canvas.create_text(10, y, anchor="nw", text=part, fill=colour, font=f.note)
+                y += line
+
+        if plan.more:
+            y += 2
+            write("Then look again: the next card is not known yet", T.FG_DIM)
+        if plan.others:
+            y += 6
+            canvas.create_text(10, y, anchor="nw", text="OTHER FIRST MOVES", fill=T.FG_DIM, font=f.small_bold)
+            y += f.small_bold.metrics("linespace") + 1
+            for label, change in plan.others[:3]:
+                cost = round(-change * 100)
+                figure = f"−{cost}%" if cost else "about equal"
+                canvas.create_text(width - 10, y, anchor="ne", text=figure, font=f.note,
+                                   fill=T.BAD if cost >= 5 else T.WARN if cost >= 2 else T.GOOD)
+                canvas.create_text(10, y, anchor="nw", fill=T.FG, font=f.note,
+                                   text=_ellipsize(label, f.note, width - 34 - f.note.measure(figure)))
+                y += line
+        if plan.replies:
+            y += 6
+            names = ", ".join(f"{name} {share:.0%}" for name, share in plan.replies[:3])
+            damage = f". You take about {plan.reply_damage:.0f}" if plan.reply_damage >= 1 else ""
+            write(f"They may answer with {names}{damage}", T.WARN)
+        return y + 6 if plan.more or plan.others or plan.replies else y
+
+    def _draw_step(self, index: int, step, card_lookup, y: int, width: int, stale: bool,
+                   later: bool = False) -> int:
         canvas, f = self.plan_canvas, self.fonts
         style = getattr(step, "badge_style", "normal")
         card = card_lookup(step.card) if step.card else None
@@ -1151,9 +1281,9 @@ class Overlay:
                 head = f"{verb} {step.card}"
         target = f"→ {step.target}" if step.target else ""
         colour = {"good": T.GOOD, "bad": T.BAD}.get(style, T.FG)
-        if stale:
+        if stale or later:
             colour = T.FG_DIM
-        target_colour = T.FG_DIM if stale else (T.BAD if step.action == "attack" else T.ACCENT)
+        target_colour = T.FG_DIM if stale or later else (T.BAD if step.action == "attack" else T.ACCENT)
 
         # Lay the text out first: the row is as tall as it needs to be.
         gap = self._step_width("  ")
@@ -1196,8 +1326,9 @@ class Overlay:
         cy = y + inner // 2
         fill = {"good": T.GOOD, "bad": T.BAD}.get(style, T.FG_DIM if stale else T.ACCENT)
         glyph = {"good": "✓", "bad": "✕"}.get(style, str(index))
-        canvas.create_oval(8, cy - 12, 32, cy + 12, fill=fill, outline="")
-        canvas.create_text(20, cy, text=glyph, fill=T.INK, font=f.body_bold)
+        canvas.create_oval(8, cy - 12, 32, cy + 12, fill=T.BG_PANEL if later else fill,
+                           outline=T.FG_DIM if later else "")
+        canvas.create_text(20, cy, text=glyph, fill=T.FG_DIM if later else T.INK, font=f.body_bold)
 
         if step.action == "attack":
             self._sword(canvas, 51, cy)
@@ -1276,6 +1407,10 @@ class Overlay:
             label = "LETHAL" if lethal == "now" else "LETHAL?"
             canvas.create_text(x, height // 2, anchor="w", text=label, fill="#ffffff", font=f.summary)
             x += f.summary.measure(label) + 12
+        if self._win and not lethal:
+            text = self._win_text()
+            canvas.create_text(x, height // 2, anchor="w", text=text, fill=T.FG, font=f.summary)
+            x += f.summary.measure(text) + 12
         if plan is None or plan.is_empty:
             text, colour = "No plan yet", T.FG_DIM
         else:
