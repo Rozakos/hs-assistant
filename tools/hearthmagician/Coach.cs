@@ -345,6 +345,92 @@ internal static partial class TurnValueExperiment
         return (game, pointers, null);
     }
 
+    // A win this turn with every card and the Hero Power, which the engine's own quick check (attacks only) does not see.
+    // Each line found is played again with other dice before it counts.
+    private static (BotAction[] Line, int Nodes, LethalOutcome Outcome) CoachWin(Game game, string[] remaining, int ms)
+    {
+        var fair = TryV7Simulation(() => FairBotState.Create(game, game.CurrentPlayer.PlayerId, 1, DeckStyle.Control,
+            new FairOptions { TrackOwnDeck = true, MaterializeOwnDeckTriggers = true, RemoveOpponentSecrets = false, ShowOwnCarriedCards = true, ShowPublicCaptures = true,
+                ExplicitOwnDeck = remaining.GroupBy(c => c).ToDictionary(g => g.Key, g => g.Count()) }));
+        if (fair?.CanExpand != true || !LethalBound.Plausible(fair.Facts)) return (null, 0, LethalOutcome.None);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        int nodes = 0;
+        var seen = new HashSet<string>();
+        var open = new Stack<(FairBotState State, BotAction[] Line, BotAction Next)>();
+        // The same moves from here, minions on the far right; null when one of them is not possible.
+        BotAction[] Replay(IEnumerable<BotAction> line, int dice, out bool won)
+        {
+            var state = dice == 0 ? fair : fair.WithArtificialSeed(dice);
+            var done = new List<BotAction>();
+            won = false;
+            foreach (var step in line)
+            {
+                var move = state.Actions.Where(a => a.Type == step.Type && a.Source == step.Source && a.Target == step.Target
+                    && a.ChooseOne == step.ChooseOne && a.ChoicesText == step.ChoicesText).MaxBy(a => a.Position);
+                if (move == null) return null;
+                var from = state;
+                state = TryV7Simulation(() => from.Apply(move));
+                if (state == null) return null;
+                done.Add(move);
+                if (state.Facts.Own.PlayState != PlayState.WON) { if (state.CanExpand) continue; return null; }
+                won = true;
+                break;
+            }
+            return [.. done];
+        }
+        // The engine replays a line four times, against every secret that fits. Many lines are tried here, so a lucky one
+        // would get through that now and then: it must also hold on twelve other rolls.
+        BotAction[] Sure(IEnumerable<BotAction> moves)
+        {
+            if (Replay(moves, 0, out bool won) is not { } line || !won) return null;
+            var check = LethalJob.Verify(fair, line, 400);
+            while (!check.IsDone) check.StepNode();
+            if (check.Result.Outcome != LethalOutcome.Found) return null;
+            for (int dice = 101; dice <= 112; dice++) if (Replay(line, dice, out won) == null || !won) return null;
+            return line;
+        }
+        // Where a minion stands rarely decides a kill: only the far right is tried.
+        void Open(FairBotState state, BotAction[] line)
+        {
+            var moves = LethalJob.ImmediateActions(state).Where(a => a.Type != PlayerTaskType.END_TURN).ToArray();
+            if (line.Length < 20) foreach (var a in moves.GroupBy(a => (a.Type, a.Source, a.Target, a.ChooseOne)).Select(g => g.MaxBy(a => a.Position)).Reverse())
+                open.Push((state, line, a));
+        }
+        Open(fair, []);
+        while (open.Count > 0)
+        {
+            if (watch.ElapsedMilliseconds > ms) return (null, nodes, LethalOutcome.Incomplete);
+            var (from, line, next) = open.Pop();
+            nodes++;
+            var state = TryV7Simulation(() => from.Apply(next));
+            if (state == null) continue;
+            var facts = state.Facts;
+            BotAction[] now = [.. line, next];
+            if (facts.Own.PlayState == PlayState.WON)
+            {
+                if (Sure(now) is not { } sure) continue;
+                // Leave out every move the win does not need.
+                for (int i = sure.Length - 2; i >= 0; i--)
+                    if (Sure(sure.Where((_, n) => n != i)) is { } shorter) sure = shorter;
+                return (sure, nodes, LethalOutcome.Found);
+            }
+            if (facts.Own.PlayState != PlayState.PLAYING || !state.CanExpand || facts.Turn != fair.Facts.Turn
+                || facts.CurrentPlayerId != facts.Own.PlayerId || !LethalBound.Plausible(facts) || !seen.Add(CoachKey(facts))) continue;
+            Open(state, now);
+        }
+        return (null, nodes, LethalOutcome.None);
+    }
+
+    // Two orders of the same moves mostly end here with the same key.
+    private static string CoachKey(FairFacts f)
+    {
+        static string Card(FairCard c) => $"{c.EntityId}:{c.CardId}:{c.Cost}:{c.Attack}:{c.Health}:{c.Exhausted}:{c.Durability}:" +
+            string.Join(',', c.Tags.Where(t => t.Value != 0).OrderBy(t => t.Key).Select(t => $"{(int)t.Key}={t.Value}"));
+        static string Side(FairPlayer s) => $"{s.Mana}|{Card(s.Hero)}|{s.Hero.Armor}|{s.HeroPower.Exhausted}|{s.Weapon?.Attack}|{s.Weapon?.Durability}|" +
+            string.Join(';', s.Board.Concat(s.Locations).Concat(s.Hand).Select(Card));
+        return Side(f.Own) + "#" + Side(f.Opponent);
+    }
+
     private static CoachReply CoachSearch(CoachBoard board, PlaySession session, ExperimentMeta meta)
     {
         var (game, pointers, skip) = CoachBuild(board, session.AiDeck, session.HumanDeck, session.Seed, meta);
@@ -366,6 +452,19 @@ internal static partial class TurnValueExperiment
                 string Card(int token) => token > 0 ? board.Tokens[token - 1].CardId : "-";
                 return $"type {x.ActionType} {Card(x.SourceTokenIdx)} -> {Card(x.TargetTokenIdx)} choose {x.ChooseOne}";
             })));
+        // Cards that are not on the table yet have no number here: 0. The app stops the line there.
+        int Token(int entity) => entity <= 0 ? -1 : pointers.GetValueOrDefault(entity, 0);
+        CoachStep[] Steps(IEnumerable<BotAction> actions) => actions?.Select(a => new CoachStep(a.Type switch
+        {
+            PlayerTaskType.PLAY_CARD => 0, PlayerTaskType.MINION_ATTACK => 1, PlayerTaskType.HERO_ATTACK => 2,
+            PlayerTaskType.HERO_POWER => 3, PlayerTaskType.END_TURN => 5, _ => 4,
+        }, Token(a.Source), Token(a.Target), a.ChooseOne, a.Position)).ToArray();
+
+        var kill = CoachWin(game, board.Remaining, 1200).Line;
+        if (kill is { Length: > 0 } && legal.FirstOrDefault(t => kill[0].Equals(BotAction.From(t))) is { } strike)
+            return new(Index(strike), (strike as PlayCardTask)?.ZonePosition ?? -1, "lethal")
+                { win = 1, root = 1, moves = new() { [Index(strike)] = 1 }, line = Steps(kill), replies = [] };
+
         session.Trace.BeforeDecision(game);
         var chosen = session.Ai.Choose(game, legal, false);
         var note = session.Ai.LastDecision;
@@ -376,13 +475,7 @@ internal static partial class TurnValueExperiment
                 if (double.IsFinite(found.Ev[i]) && Index(note.Tasks[i]) is >= 0 and var move)
                     moves[move] = Math.Max(moves.GetValueOrDefault(move, 0), Math.Round(found.Ev[i], 4));
 
-        // Cards that are not on the table yet have no number here: 0. The app stops the line there.
-        int Token(int entity) => entity <= 0 ? -1 : pointers.GetValueOrDefault(entity, 0);
-        var line = session.Ai.CoachLine?.Select(a => new CoachStep(a.Type switch
-        {
-            PlayerTaskType.PLAY_CARD => 0, PlayerTaskType.MINION_ATTACK => 1, PlayerTaskType.HERO_ATTACK => 2,
-            PlayerTaskType.HERO_POWER => 3, PlayerTaskType.END_TURN => 5, _ => 4,
-        }, Token(a.Source), Token(a.Target), a.ChooseOne, a.Position)).ToArray();
+        var line = Steps(session.Ai.CoachLine);
 
         var answers = found == null ? [] : session.Ai.CoachAnswersTo(found.Chosen);
         int count = Math.Max(1, answers.Count);

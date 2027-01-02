@@ -15,6 +15,7 @@ internal static partial class TurnValueExperiment
         int Number(string key, int or) => options.TryGetValue(key, out var text) ? int.Parse(text) : or;
         var meta = ExperimentMeta.Load("black-empire");
         var decks = AutoDeckPool.Load(options["decks"], meta, false).Decks;
+        if (options.TryGetValue("wins", out var wins)) return CoachWins(System.Text.Json.JsonSerializer.Deserialize<CoachBoard[]>(File.ReadAllText(wins)), decks, meta, Number("ms", 1500));
         if (options.TryGetValue("boards", out var boards)) return CoachReal(System.Text.Json.JsonSerializer.Deserialize<CoachBoard[]>(File.ReadAllText(boards)), decks, meta);
         int first = Number("first", 0), games = Number("games", 200);
         var until = DateTime.UtcNow.AddSeconds(Number("seconds", 50));
@@ -53,6 +54,23 @@ internal static partial class TurnValueExperiment
         });
         Console.WriteLine($"decks {decks.Length} games {played} positions {positions} clean {clean} not searched {unsearched}");
         foreach (var (what, (count, where)) in found.OrderByDescending(x => x.Value.Count)) Console.WriteLine($"{count,6}  {what}   [{where}]");
+        return 0;
+    }
+
+    // wins=FILE ms=N: looks for a win this turn in every position and prints how long it took.
+    private static int CoachWins(CoachBoard[] boards, ImportedDeck[] decks, ExperimentMeta meta, int ms)
+    {
+        Parallel.For(0, boards.Length, new ParallelOptions { MaxDegreeOfParallelism = 3 }, n =>
+        {
+            var board = boards[n];
+            ImportedDeck Pick(int side) => decks.First(d => d.Hero.Class.ToString().Equals(board.Classes[side], StringComparison.OrdinalIgnoreCase));
+            var (game, pointers, skip) = CoachBuild(board, Pick(0), Pick(1), 1, meta);
+            if (skip != null) { Console.WriteLine($"{n}: skipped {skip}"); return; }
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            var (line, nodes, outcome) = CoachWin(game, board.Remaining, ms);
+            Console.WriteLine($"{n} turn {board.Turn}: {outcome} {nodes} nodes {started.ElapsedMilliseconds} ms  " + string.Join(" > ", (line ?? []).Select(a =>
+                $"{a.Type} {(pointers.TryGetValue(a.Source, out int t) ? Cards.FromId(board.Tokens[t - 1].CardId)?.Name : "")}")));
+        });
         return 0;
     }
 

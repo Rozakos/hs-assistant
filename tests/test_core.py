@@ -39,6 +39,8 @@ CARDS = CardDB([
     card(17, "Accuser", cost=5, attack=5, health=5, text="<b>Infuse (5):</b> Gain \"<b>Battlecry:</b> Deal 5 damage.\""),
     card(18, "Seed", "SPELL", 1, text="<b>Questline:</b> Take 12 damage on your turns. <b>Reward:</b> <b>Lifesteal</b>. Deal $3 damage to the enemy hero."),
     card(19, "Steady Shot", "HERO_POWER", 2, text="<b>Hero Power</b> Deal $2 damage to the enemy hero."),
+    card(25, "Shapeshift", "HERO_POWER", 2, text="<b>Hero Power</b>\n+$a1 Attack this turn.\n+$d1 Armor."),
+    card(26, "Bear", cost=3, attack=2, health=3, text="<b>Battlecry:</b> Give your hero this minion's Attack this turn."),
     card(20, "Twin Blade", "WEAPON", 3, attack=3, health=2, text="<b>Windfury</b>", mechanics=["WINDFURY"]),
     card(22, "Claw or Grow", "SPELL", 3, text="<b>Choose One</b>", mechanics=["CHOOSE_ONE"]),
     card(23, "Maul", "SPELL", 3), card(24, "Grow", "SPELL", 3),
@@ -298,6 +300,24 @@ def test_the_coin_can_pay_for_the_hero_power():
     game.entity(31, 1, 19, "PLAY", CARDTYPE="HERO_POWER", COST=2)
     plan = planner.quick_plan(game.start())
     assert plan.lethal and [s.card for s in plan.steps] == ["The Coin", "Steady Shot"]
+
+
+def test_attack_for_our_hero_counts_towards_the_kill():
+    # 2027-01-02, turn 12: they had 1 health and the plan was to play three cards.
+    def position(enemy_hp, **tags):
+        game = Game(mana=7, enemy_hp=enemy_hp)
+        game.entity(31, 1, 25, "PLAY", CARDTYPE="HERO_POWER", COST=2)
+        game.hand(30, 26, 3, ATK=2, HEALTH=3)
+        for name, value in tags.items():
+            game.tag(4, name, value)
+        return planner.quick_plan(game.start())
+    plan = position(1)
+    assert plan.lethal and [s.card for s in plan.steps] == ["Shapeshift", "Your hero"]
+    plan = position(3)
+    assert plan.lethal and {s.card for s in plan.steps} == {"Shapeshift", "Bear", "Your hero"}
+    assert not position(4).lethal
+    assert not position(1, NUM_ATTACKS_THIS_TURN=1).lethal
+    assert not position(1, FROZEN=1).lethal
 
 
 def _replay(attackers, defenders, swings):

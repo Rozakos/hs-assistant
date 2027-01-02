@@ -29,8 +29,9 @@ AREA = {ALL_ENEMIES, ALL_ENEMY_MINIONS, ALL_MINIONS}
 @dataclass(frozen=True)
 class Effect:
     kind: str
-    """damage | destroy | armor | heal | draw"""
+    """damage | destroy | armor | heal | draw | hero_attack"""
     amount: int = 0
+    """-1 for hero_attack: as much as the minion's own attack."""
     scope: str = ""
     spell_damage: bool = False
     """Printed as $N: Spell Damage adds to it."""
@@ -67,7 +68,10 @@ _DAMAGE = re.compile(
     re.I,
 )
 _DESTROY = re.compile(r"^destroy (an enemy minion|a minion)$", re.I)
-_ARMOR = re.compile(r"^gain (\d+) armor$", re.I)
+_ARMOR = re.compile(r"^(?:gain |\+\$?[ad]?)(\d+) armor$", re.I)
+# Hero Powers are printed as "+$a1 Attack this turn."
+_HERO_ATTACK = re.compile(
+    r"^(?:give your hero )?(?:\+\$?a?(?P<n>\d+)|(?P<own>this minion's)) attack this turn$", re.I)
 _HEAL = re.compile(r"^restore #?(\d+) health(?: to your hero)?$", re.I)
 _DRAW = re.compile(r"^draw (a|\d+) (?:cards?|minions?|spells?|weapons?)$", re.I)
 
@@ -143,6 +147,9 @@ def _clause(clause: str) -> Effect | None:
     match = _ARMOR.match(clause)
     if match:
         return Effect("armor", int(match[1]))
+    match = _HERO_ATTACK.match(clause)
+    if match and (match["own"] or clause[0] == "+" or "hero" in clause.lower()):
+        return Effect("hero_attack", -1 if match["own"] else int(match["n"]))
     match = _HEAL.match(clause)
     if match:
         return Effect("heal", int(match[1]))

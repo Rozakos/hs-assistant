@@ -147,6 +147,22 @@ def _hit(defenders: list[Defender], ident: int, amount: int, destroy: bool = Fal
     return out
 
 
+def _hero_gain(effect: effects.Effect, play: Play) -> int:
+    return max(0, play.hand.attack) if effect.amount < 0 else effect.amount
+
+
+def _arm(table: _Table, attackers: list[Attacker], gain: int) -> list[Attacker]:
+    """Attack for our hero this turn, if it can still swing."""
+    if gain <= 0 or table.hero_done:
+        return attackers
+    if any(a.is_hero for a in attackers):
+        return [replace(a, attack=a.attack + gain) if a.is_hero else a for a in attackers]
+    return attackers + [
+        Attacker("Your hero", gain, not table.immune, health=max(1, table.my_health + table.my_armor),
+                 is_hero=True, divine_shield=table.my_immune, ident=table.hero_id)
+    ]
+
+
 def _apply(table: _Table, plays: tuple[Play, ...], targets: dict[int, int]):
     """Position after the cards, before the attacks."""
     attackers, defenders = list(table.attackers), list(table.defenders)
@@ -160,6 +176,8 @@ def _apply(table: _Table, plays: tuple[Play, ...], targets: dict[int, int]):
                 heal += effect.amount
             elif effect.kind == "draw":
                 draws += effect.amount
+            elif effect.kind == "hero_attack":
+                attackers = _arm(table, attackers, _hero_gain(effect, play))
             elif effect.kind == "destroy":
                 defenders = _hit(defenders, targets.get(play.hand.entity_id, 0), 0, destroy=True)
             elif effect.kind == "damage":
@@ -403,6 +421,9 @@ def _reach(table: _Table, play: Play) -> int:
         damage += play.hand.attack
     if play.kind == "WEAPON" and not table.hero_done:
         damage += play.hand.attack * _weapon_swings(play)
+    if not table.hero_done:
+        swings = max([a.swings for a in table.attackers if a.is_hero], default=1)
+        damage += swings * sum(_hero_gain(e, play) for e in play.reading.effects if e.kind == "hero_attack")
     return damage
 
 
@@ -530,7 +551,7 @@ def _write(table: _Table, line: Line, unsure: list[str], matchup: Matchup | None
         early = (
             play.coin or effect is not None or play.kind == "WEAPON"
             or play.hand.rush or play.hand.charge
-            or any(e.kind in ("damage", "draw") for e in play.reading.effects)
+            or any(e.kind in ("damage", "draw", "hero_attack") for e in play.reading.effects)
             or (play.kind == "SPELL")
         )
         (first if early else later).append((0 if play.coin else 1, step))
