@@ -69,7 +69,7 @@ something other than the default line.
 With HearthMagician installed, check **Auto Mira** for a new suggestion after
 each move on your Standard turns. Set `"mira_auto": true` in config.json to start
 with it checked. **Mira** also requests one move manually. The first request
-loads the model on CPU. The quick plan stays visible while Mira runs, and a confirmed lethal
+loads the model. The quick plan stays visible while Mira runs, and a confirmed lethal
 keeps priority. If the board or legal moves change, the assistant drops the
 old answer.
 
@@ -119,8 +119,8 @@ changes. See `state/app.log` for results and failures.
 
 Marks on the game: a green ring on what to use, a gold arrow and ring on the
 target, the card's place in hand, and PLAY when there is nothing to aim at.
-Mira does not choose where a minion goes, and does not suggest Choose One cards,
-Titan abilities or answers to a Discover. `python tools/preview_marks.py DIR`
+PICK marks the card to take from a Discover. Mira does not choose where a minion
+goes. `python tools/preview_marks.py DIR`
 renders the marks over a sketch of the board.
 
 ### Coach mode
