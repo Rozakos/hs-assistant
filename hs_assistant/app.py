@@ -717,6 +717,9 @@ class Assistant:
             plan._status = plan.status_for(self.state.turn, self.state.is_local_turn())
         self.overlay.set_plan(plan, self.card_db.by_name)
         if plan is not None:
+            # What was on screen: lets a doubtful move be looked up after the match.
+            log.info("Advice (%s%s) on turn %d: %s", plan.source, ", win" if plan.lethal else "", self.state.turn,
+                     "; ".join(s.label() for s in plan.steps) or plan.summary)
             found = (self.card_db.by_name(s.card) for s in plan.steps)
             self.overlay.tiles.prefetch([c.card_id for c in found if c])
         self._next_marks = 0.0
@@ -1194,7 +1197,7 @@ def _setup_logging() -> None:
         handler.close()
     APP_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     handler = logging.handlers.RotatingFileHandler(
-        APP_LOG_PATH, maxBytes=256_000, backupCount=1, encoding="utf-8", delay=True
+        APP_LOG_PATH, maxBytes=1_000_000, backupCount=1, encoding="utf-8", delay=True
     )
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     log.addHandler(handler)

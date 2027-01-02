@@ -172,6 +172,13 @@ def test_auto_mira_follows_moves_without_repeating_or_calling_claude(paths, monk
     assert calls == [1, 1]
 
 
+def test_advice_on_screen_is_logged(paths, caplog):
+    assistant, overlay, clock = make_app(paths)
+    with caplog.at_level("INFO"):
+        assistant._show_plan(plan_mod.Plan(steps=[plan_mod.Step("play", "Bloatray")], source="mira", lethal=True))
+    assert "Advice (mira, win)" in caplog.text and "Play Bloatray" in caplog.text
+
+
 def test_late_legend_cannot_replace_next_move(paths):
     assistant, overlay, clock = make_app(paths)
     plan = plan_mod.Plan(summary="New move", source="mira")
