@@ -507,6 +507,7 @@ def _names(table: _Table) -> tuple[dict[int, str], dict[int, str]]:
 def _write(table: _Table, line: Line, unsure: list[str], matchup: Matchup | None) -> Plan:
     names, spots = _names(table)
     first, attack_now, later = [], [], []
+    actors = {}  # step -> (who acts, on whom), by entity
     for play in line.plays:
         target = line.targets.get(play.hand.entity_id, 0)
         note = f"{play.cost} mana"
@@ -525,6 +526,7 @@ def _write(table: _Table, line: Line, unsure: list[str], matchup: Matchup | None
             else "equip" if play.kind == "WEAPON" else "play",
             card=play.name, target=names.get(target, "") if effect and target else "", note=note,
         )
+        actors[id(step)] = play.hand.entity_id, target or None
         early = (
             play.coin or effect is not None or play.kind == "WEAPON"
             or play.hand.rush or play.hand.charge
@@ -539,6 +541,7 @@ def _write(table: _Table, line: Line, unsure: list[str], matchup: Matchup | None
             if ident in spots:
                 note += f"; {whose} {spots[ident]}"
         attack_now.append(Step("attack", swing.attacker, swing.target, note))
+        actors[id(attack_now[-1])] = swing.attacker_id, swing.target_id
 
     steps = [s for _k, s in sorted(first, key=lambda x: x[0])] + attack_now + [s for _k, s in later]
     spent = sum(p.cost for p in line.plays if not p.coin)
@@ -569,8 +572,14 @@ def _write(table: _Table, line: Line, unsure: list[str], matchup: Matchup | None
     if matchup is not None and not line.lethal:
         watch += [f"{e.card.name} {round(e.chance * 100)}%" for e in matchup.likely
                   if e.danger and e.chance >= 0.12][:3]
-    return Plan(summary=summary, steps=steps, watch_for=watch, mana_spent=spent,
+    plan = Plan(summary=summary, steps=steps, watch_for=watch, mana_spent=spent,
                 for_turn=table.state.turn, source="local", lethal=line.lethal)
+    source, target = actors.get(id(steps[0]), (0, None))
+    if target == FACE_ID:
+        target = next((e.entity_id for e in table.state._entities_in("PLAY", table.state.opponent_player_id)
+                       if e.card_type == "HERO"), None)
+    plan._first = source, target
+    return plan
 
 
 # -- mulligan -----------------------------------------------------------------

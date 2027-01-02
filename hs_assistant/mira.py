@@ -113,6 +113,10 @@ class Decision:
     # counts locations, unlike the slot the network is told.
     points: list[tuple[int, int, int]]
     search: dict | None = None
+    blocked: str = field(default="", compare=False)
+    """Why the search cannot take this position, for the log."""
+    prefer: int = field(default=-1, compare=False)
+    """The network's own move, so the search can go on without an option it does not know."""
     names: list[str] = field(default_factory=list)
     """What to call each token in a plan."""
     gifts: list[str] = field(default_factory=list)
@@ -764,11 +768,16 @@ def _moves(state, deck, options, dense, tokens, pointers, labels, points):
     # Decline search where the snapshot cannot reproduce major public effects.
     extra = state.shuffled_in(me)
     weapons = [(p, state.weapon(p)) for p in players]
-    if (len(actions) > 1 and sum(remaining.values()) + sum(extra.values()) == state.deck_count(me)
-            and all(n >= 0 for n in remaining.values())
-            and all(weapon is None or weapon.card for _, weapon in weapons)
-            and all(e.int_tag("QUEST_PROGRESS_TOTAL") for e in state.entities.values() if e.zone == "SECRET")
-            and not any(e.card_type == "LOCATION" and e.zone == "PLAY" for e in state.entities.values())):
+    known = sum(remaining.values()) + sum(extra.values())
+    result.blocked = "; ".join(why for why, bad in (
+        ("a choice" if state.choice else "one move", len(actions) < 2 or bool(state.choice)),
+        (f"deck of {state.deck_count(me)}, {known} known", known != state.deck_count(me)),
+        ("drawn but not in the list: " + ", ".join(c for c, n in remaining.items() if n < 0), min(remaining.values(), default=0) < 0),
+        ("unknown weapon", any(weapon and not weapon.card for _, weapon in weapons)),
+        ("secret", any(e.zone == "SECRET" and not e.int_tag("QUEST_PROGRESS_TOTAL") for e in state.entities.values())),
+        ("location", any(e.card_type == "LOCATION" and e.zone == "PLAY" for e in state.entities.values())),
+    ) if bad)
+    if not result.blocked:
         result.search = dict(
             Turn=state.turn, Classes=[state.hero_class(p).upper().replace(" ", "") for p in players],
             Remaining=list(remaining.elements()), EnemyDeck=state.deck_count(enemy),
@@ -1024,7 +1033,7 @@ class SearchWorker:
         timer.daemon = True
         timer.start()
         try:
-            process.stdin.write(json.dumps(dict(request.search, Id=self._ident)) + "\n")
+            process.stdin.write(json.dumps(dict(request.search, Id=self._ident, Prefer=request.prefer)) + "\n")
             process.stdin.flush()
             move = self._read(process, len(request.steps))
             self._fresh = False
@@ -1133,7 +1142,8 @@ class Legend:
                         if move:
                             self.results((ticket, game, request, move))
                         else:
-                            log.info("Legend skipped position with unmatched simulator options")
+                            log.info("Legend skipped position with unmatched simulator options: %s",
+                                     getattr(worker, "missing", None))
                         job = self.jobs.get()
                 self.worker = None
         except Exception:

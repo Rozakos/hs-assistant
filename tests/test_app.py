@@ -674,6 +674,7 @@ class FakeRequest:
     """A position with three moves; the search likes number 1."""
     steps = [plan_mod.Step("play", f"move {i}") for i in range(3)]
     search = {"x": 1}
+    blocked = ""
 
     def advice(self, judged):
         return plan_mod.Plan(steps=[plan_mod.Step("play", f"move {judged.index}")], source="mira")
@@ -763,3 +764,34 @@ def test_a_choice_is_marked_though_no_move_is_offered(paths, monkeypatch):
     clock.now += 1
     assistant._pump_mulligan_marks()
     assert drawn[-1] == ([.3, .7], 1)
+
+
+@pytest.mark.parametrize("mode, shown", [("lethal", "searched 1"), ("search", "Bear")])
+def test_a_found_win_stays_up_while_mira_looks_for_a_surer_one(paths, monkeypatch, mode, shown):
+    assistant, overlay, clock = make_app(paths, hearthmagician_dir="model", mira_legend=True)
+    append(paths.power, new_game())
+    run(assistant, clock, 3)
+    request = FakeRequest()
+    request.plan = lambda index: SimpleNamespace(_move=((4, index, 3), (2, 0, 1)))
+    monkeypatch.setattr(app_mod.mira, "decision", lambda state, deck: request)
+    win = plan_mod.Plan(steps=[plan_mod.Step("attack", "Bear", "face")], source="local", lethal=True)
+    win._first = 31, 66
+    assistant._mark_first(win)
+    assert win._move == ((4, 1, 3), (2, 0, 1))  # drawn on the game like one of Mira's
+    assistant._show_plan(win)
+    started = []
+    monkeypatch.setattr(assistant, "_start_mira", started.append)
+    assistant.config.mira_auto, assistant._mira_checked = True, None
+    clock.now += 60 if hasattr(clock, "now") else 0
+    assistant._auto_mira()
+    assert started == [request]
+    submitted = []
+    assistant._legend = SimpleNamespace(submit=lambda *job: submitted.append(job), close=lambda: None)
+    assistant._mira_policy = SimpleNamespace(device="cuda", win_rates=dict)
+    assistant._mira_pending = (assistant._games, request, win)
+    assistant._mira_results.put(app_mod.mira.Judgement(0, .9, []))
+    assistant._pump_mira()
+    assert overlay.plan is win
+    assistant._search_results.put((*submitted[0], {"index": 1, "mode": mode, "moves": {}}))
+    assistant._pump_search()
+    assert overlay.plan.steps[0].card == shown

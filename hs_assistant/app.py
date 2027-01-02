@@ -695,7 +695,18 @@ class Assistant:
         quick.provisional = False
         if self._plan and self._plan.source == "mira" and not quick.lethal:
             return  # still the answer for this very position
+        if quick.lethal:
+            self._mark_first(quick)
         self._show_plan(quick)
+
+    def _mark_first(self, plan: plan_mod.Plan) -> None:
+        """Point at the first move of a winning line on the game itself, as Mira's moves are."""
+        start = getattr(plan, "_first", None)
+        request = mira.decision(self.state, self.deck_watcher.deck) if start else None
+        source, target = start or (0, 0)
+        index = request.find(source, target, -1) if request else None
+        if index is not None:
+            plan._move = request.plan(index)._move
 
     def _show_plan(self, plan: plan_mod.Plan | None) -> None:
         if plan is None and self._plan is None:
@@ -802,7 +813,7 @@ class Assistant:
         if self._mira_checked == self._rendered or self.clock() - self._board_changed_at < FLUSH_AFTER:
             return
         self._mira_checked = self._rendered
-        if self._plan and (self._plan.lethal or self._plan.source != "local"):
+        if self._plan and self._plan.source != "local":
             return
         request = self._mira_now()
         if request:
@@ -815,9 +826,6 @@ class Assistant:
         request = None if self.catching_up else self._mira_now()
         if request is None:
             self.overlay.set_status("Mira needs legal moves on your Standard turn", "warn")
-            return
-        if self._plan and self._plan.lethal:
-            self.overlay.set_status("Quick plan already found lethal", "good")
             return
         self._start_mira(request)
 
@@ -845,8 +853,8 @@ class Assistant:
         judged = self._mira_results.get()
         game, request, previous = self._mira_pending
         self._mira_pending = None
-        replaced = (self._plan is not previous and self._plan is not None
-                    and (self._plan.lethal or self._plan.source != "local"))
+        replaced = self._plan is not previous and self._plan is not None and self._plan.source != "local"
+        winning = self._plan is not None and self._plan.lethal and not self.state.choice
         if judged is None:
             # Without a model, every further move would try to load it again.
             self._mira_broken = self._mira_policy is None
@@ -857,7 +865,8 @@ class Assistant:
             self._mira_shown = request
             log.info("Mira verified current legal move on turn %d among %d candidates",
                      self.state.turn, len(request.steps))
-            self._show_plan(request.advice(judged))
+            if not winning:  # a proven win stays up; the search may still show a surer way to it
+                self._show_plan(request.advice(judged))
             where = "GPU" if self._mira_policy.device == "cuda" else "CPU"
             self.overlay.set_status(f"Mira · local {where}", "good")
             self._their_cards = judged.hand
@@ -865,6 +874,9 @@ class Assistant:
                 self._win_history.append((self.state.turn, judged.win))
                 self._show_win()
             self._step("prediction", self._refresh_matchup)
+            request.prefer = judged.index
+            if request.blocked and not self.state.choice and len(request.steps) > 1:
+                log.info("No whole-turn search on turn %d: %s", self.state.turn, request.blocked)
             if request.search and self.config.mira_legend:
                 if self._legend is None:
                     self._legend = mira.Legend(self._mira_policy.search_server, self._search_results.put)
@@ -885,7 +897,8 @@ class Assistant:
                 self.overlay.set_status("Legend failed — showing Mira's move", "warn")
             return
         if (ticket != self._search_ticket or game != self._games or self._request
-                or not self._plan or self._plan.source != "mira" or request != self._mira_now()):
+                or not self._plan or request != self._mira_now()
+                or not (self._plan.source == "mira" or self._plan.lethal and found["mode"] == "lethal")):
             return
         self._mira_searched = request, found
         plan = request.line(found)

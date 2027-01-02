@@ -13,7 +13,7 @@ internal static partial class TurnValueExperiment
     private record CoachMove(int ActionType, int SourceTokenIdx, int TargetTokenIdx, int ChooseOne);
     private record CoachBoard(long Id, int Turn, string[] Classes, CoachToken[] Tokens, string[] Remaining,
         int EnemyDeck, int Played, CoachMove[] Actions, bool First = true, CoachPlay[] Plays = null, CoachQuest[] Quests = null,
-        CoachWeapon[] Weapons = null, CoachShuffled[] Shuffled = null, bool Dump = false);
+        CoachWeapon[] Weapons = null, CoachShuffled[] Shuffled = null, int Prefer = -1, bool Dump = false);
     private record CoachWeapon(string Card, int Attack, int Durability, bool Own);
     private record CoachShuffled(string Maker, int Count);
     // A quest, timed aura or objective: each counts its progress up to a total.
@@ -152,6 +152,13 @@ internal static partial class TurnValueExperiment
         if (!board.First) game.FirstPlayer = game.Player2;
         session.Ai.CoachDeck(board.Remaining);
         game.BeginLiveSnapshotHistory();
+        // Kindred and the like look at what each player played on their last turn. Before the hand: it changes costs.
+        foreach (var (who, ours, turn) in new[] { (game.Player1, true, board.Turn - 2), (game.Player2, false, board.Turn - 1) })
+        {
+            var last = (board.Plays ?? []).Where(x => x.Own == ours && x.Turn == turn).Select(x => TryCard(x.Card)).OfType<Card>().ToList();
+            who.RestoreCardsPlayedPreviousTurn(last);
+            who.NumElementalsPlayedLastTurn = last.Count(c => c.IsRace(Race.ELEMENTAL));
+        }
         var rng = new Random(session.Seed);
         foreach (var id in board.Remaining.OrderBy(_ => rng.Next()))
             Entity.FromCard(game.Player1, Cards.FromId(id), zone: game.Player1.DeckZone);
@@ -286,7 +293,8 @@ internal static partial class TurnValueExperiment
         var legal = Legal(game, 0).Where(t => Index(t) >= 0).ToList();
         // index -1: the simulator cannot reproduce every move the game offers.
         var known = legal.Select(Index).ToHashSet();
-        if (known.Count != board.Actions.Length)
+        // A few it lacks are no reason to plan nothing, as long as the network does not prefer one of those.
+        if (known.Count != board.Actions.Length && (!known.Contains(board.Prefer) || known.Count * 2 < board.Actions.Length))
             return new(-1, -1, "skip", string.Join("; ", board.Actions.Where((_, i) => !known.Contains(i)).Select(x =>
             {
                 string Card(int token) => token > 0 ? board.Tokens[token - 1].CardId : "-";
